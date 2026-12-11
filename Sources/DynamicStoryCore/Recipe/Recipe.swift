@@ -155,6 +155,7 @@ public enum SolarPhase: String, Sendable, Hashable, Codable, CaseIterable {
 
 public struct ScheduleConfig: Sendable, Hashable, Codable {
     public var driver: ScheduleDriver?
+    public var holdNightPlateau: Bool?
     public var nightRange: TimeRange
     public var targetFrameCount: Int
     public var lightAppearanceFrame: TimeOfDay
@@ -164,14 +165,22 @@ public struct ScheduleConfig: Sendable, Hashable, Codable {
         driver ?? .time
     }
 
+    /// When true (default in lighting 24h mode), holds the night frame static during `nightRange` to save HEIC size.
+    /// When false, lighting interpolation spans the full 24-hour cycle evenly.
+    public var effectiveHoldNightPlateau: Bool {
+        holdNightPlateau ?? true
+    }
+
     public init(
         driver: ScheduleDriver? = .time,
+        holdNightPlateau: Bool? = nil,
         nightRange: TimeRange,
         targetFrameCount: Int,
         lightAppearanceFrame: TimeOfDay,
         darkAppearanceFrame: TimeOfDay
     ) {
         self.driver = driver
+        self.holdNightPlateau = holdNightPlateau
         self.nightRange = nightRange
         self.targetFrameCount = targetFrameCount
         self.lightAppearanceFrame = lightAppearanceFrame

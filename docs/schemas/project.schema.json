@@ -54,6 +54,11 @@
           "default": "time",
           "description": "'time' writes apple_desktop:h24 (fixed 24-hour clock); 'solar' writes apple_desktop:solar (follows local sunrise/sunset)."
         },
+        "holdNightPlateau": {
+          "type": ["boolean", "null"],
+          "default": true,
+          "description": "In 24-hour lighting mode, holds the night frame static across nightRange to save file size; set false to interpolate across all 24 hours."
+        },
         "targetFrameCount": {
           "type": "integer",
           "minimum": 1,

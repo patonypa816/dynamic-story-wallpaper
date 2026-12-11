@@ -287,6 +287,18 @@ struct InspectorPanelView: View {
     }
 
     @ViewBuilder
+    private func coverOptionLabel(index: Int, frame: KeyframeSpec, driver: ScheduleDriver) -> some View {
+        if driver == .solar {
+            Label(
+                "\(store.solarPhaseLabel(frame.effectiveSolarPhase)) (\(frame.time.formatted))",
+                systemImage: store.solarPhaseIcon(frame.effectiveSolarPhase)
+            )
+        } else {
+            Text("#\(index) · \(frame.time.formatted)")
+        }
+    }
+
+    @ViewBuilder
     private var projectInspectorForm: some View {
         if let recipe = store.recipe {
             let sortedFrames = store.sortedKeyframes
@@ -370,53 +382,8 @@ struct InspectorPanelView: View {
                 }
 
                 Section {
-                    if recipe.schedule.effectiveDriver == .time {
-                        TimeOfDayPicker(
-                            title: store.t("进入夜晚", "Night Starts"),
-                            time: Binding(
-                                get: { store.recipe?.schedule.nightRange.start ?? (try! TimeOfDay(hour: 20, minute: 0)) },
-                                set: { newVal in
-                                    guard store.recipe?.schedule.nightRange.start != newVal else { return }
-                                    store.recipe?.schedule.nightRange.start = newVal
-                                    store.markRecipeDirty()
-                                }
-                            )
-                        )
-                        TimeOfDayPicker(
-                            title: store.t("进入白天", "Day Starts"),
-                            time: Binding(
-                                get: { store.recipe?.schedule.nightRange.end ?? (try! TimeOfDay(hour: 8, minute: 0)) },
-                                set: { newVal in
-                                    guard store.recipe?.schedule.nightRange.end != newVal else { return }
-                                    store.recipe?.schedule.nightRange.end = newVal
-                                    store.markRecipeDirty()
-                                }
-                            )
-                        )
-                        TimeOfDayPicker(
-                            title: store.t("浅色静态图", "Light Cover"),
-                            time: Binding(
-                                get: { store.recipe?.schedule.lightAppearanceFrame ?? (try! TimeOfDay(hour: 13, minute: 30)) },
-                                set: { newVal in
-                                    guard store.recipe?.schedule.lightAppearanceFrame != newVal else { return }
-                                    store.recipe?.schedule.lightAppearanceFrame = newVal
-                                    store.markRecipeDirty()
-                                }
-                            )
-                        )
-                        TimeOfDayPicker(
-                            title: store.t("深色静态图", "Dark Cover"),
-                            time: Binding(
-                                get: { store.recipe?.schedule.darkAppearanceFrame ?? (try! TimeOfDay(hour: 20, minute: 0)) },
-                                set: { newVal in
-                                    guard store.recipe?.schedule.darkAppearanceFrame != newVal else { return }
-                                    store.recipe?.schedule.darkAppearanceFrame = newVal
-                                    store.markRecipeDirty()
-                                }
-                            )
-                        )
-                    } else if !sortedFrames.isEmpty {
-                        Picker(store.t("浅色静态图", "Light Cover"), selection: Binding(
+                    if !sortedFrames.isEmpty {
+                        Picker(store.t("浅色桌面封面", "Light Cover"), selection: Binding(
                             get: {
                                 closestKeyframe(to: recipe.schedule.lightAppearanceFrame, in: sortedFrames)?.id
                                     ?? sortedFrames[0].id
@@ -428,16 +395,13 @@ struct InspectorPanelView: View {
                                 store.markRecipeDirty()
                             }
                         )) {
-                            ForEach(sortedFrames) { kf in
-                                Label(
-                                    "\(store.solarPhaseLabel(kf.effectiveSolarPhase)) (\(kf.time.formatted))",
-                                    systemImage: store.solarPhaseIcon(kf.effectiveSolarPhase)
-                                )
-                                .tag(kf.id)
+                            ForEach(Array(sortedFrames.enumerated()), id: \.element.id) { idx, kf in
+                                coverOptionLabel(index: idx + 1, frame: kf, driver: recipe.schedule.effectiveDriver)
+                                    .tag(kf.id)
                             }
                         }
 
-                        Picker(store.t("深色静态图", "Dark Cover"), selection: Binding(
+                        Picker(store.t("深色桌面封面", "Dark Cover"), selection: Binding(
                             get: {
                                 closestKeyframe(to: recipe.schedule.darkAppearanceFrame, in: sortedFrames)?.id
                                     ?? sortedFrames[sortedFrames.count - 1].id
@@ -449,17 +413,65 @@ struct InspectorPanelView: View {
                                 store.markRecipeDirty()
                             }
                         )) {
-                            ForEach(sortedFrames) { kf in
-                                Label(
-                                    "\(store.solarPhaseLabel(kf.effectiveSolarPhase)) (\(kf.time.formatted))",
-                                    systemImage: store.solarPhaseIcon(kf.effectiveSolarPhase)
-                                )
-                                .tag(kf.id)
+                            ForEach(Array(sortedFrames.enumerated()), id: \.element.id) { idx, kf in
+                                coverOptionLabel(index: idx + 1, frame: kf, driver: recipe.schedule.effectiveDriver)
+                                    .tag(kf.id)
                             }
                         }
                     }
+
+                    if recipe.mode == .lighting && recipe.schedule.effectiveDriver == .time {
+                        Toggle(
+                            store.t("夜间保持画面静止（省体积）", "Hold Night Static (Smaller File)"),
+                            isOn: Binding(
+                                get: { store.recipe?.schedule.effectiveHoldNightPlateau ?? true },
+                                set: { newVal in
+                                    guard store.recipe?.schedule.effectiveHoldNightPlateau != newVal else { return }
+                                    store.recipe?.schedule.holdNightPlateau = newVal
+                                    store.markRecipeDirty()
+                                }
+                            )
+                        )
+
+                        if recipe.schedule.effectiveHoldNightPlateau {
+                            TimeOfDayPicker(
+                                title: store.t("开始静止", "Night Starts"),
+                                time: Binding(
+                                    get: { store.recipe?.schedule.nightRange.start ?? (try! TimeOfDay(hour: 20, minute: 0)) },
+                                    set: { newVal in
+                                        guard store.recipe?.schedule.nightRange.start != newVal else { return }
+                                        store.recipe?.schedule.nightRange.start = newVal
+                                        store.markRecipeDirty()
+                                    }
+                                )
+                            )
+                            TimeOfDayPicker(
+                                title: store.t("恢复变化", "Day Resumes"),
+                                time: Binding(
+                                    get: { store.recipe?.schedule.nightRange.end ?? (try! TimeOfDay(hour: 8, minute: 0)) },
+                                    set: { newVal in
+                                        guard store.recipe?.schedule.nightRange.end != newVal else { return }
+                                        store.recipe?.schedule.nightRange.end = newVal
+                                        store.markRecipeDirty()
+                                    }
+                                )
+                            )
+                        }
+                    }
                 } header: {
-                    Text(store.t("时间与静态封面", "Schedule & Covers"))
+                    Text(store.t("静态外观封面", "Static Covers"))
+                } footer: {
+                    if recipe.mode == .lighting && recipe.schedule.effectiveDriver == .time {
+                        Text(store.t(
+                            "浅/深色封面用于系统静态外观及访达预览。开启夜间静止可在深夜复用同一帧以缩小文件；若含午夜星空等变化请关闭。",
+                            "Covers are used for macOS static appearance and Finder thumbnails. Turn off Hold Night Static if you have midnight/aurora transitions."
+                        ))
+                    } else {
+                        Text(store.t(
+                            "当系统关闭动态或设为浅/深色静态外观时，将固定展示你选中的这两张封面（也可在左侧右键快捷设置）。",
+                            "Shown when macOS uses static Light/Dark appearance or Finder thumbnails (also settable via right-click in the sidebar)."
+                        ))
+                    }
                 }
 
                 Section {

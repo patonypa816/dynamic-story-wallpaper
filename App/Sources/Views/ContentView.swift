@@ -184,6 +184,17 @@ struct ContentView: View {
                         handleImageDrop(providers: providers, for: kf.id)
                     }
                     .contextMenu {
+                        Button(store.t("设为浅色桌面封面", "Set as Light Cover")) {
+                            store.recipe?.schedule.lightAppearanceFrame = kf.time
+                            store.markRecipeDirty()
+                            store.showToast(store.t("已设为浅色桌面封面", "Set as Light Cover"))
+                        }
+                        Button(store.t("设为深色桌面封面", "Set as Dark Cover")) {
+                            store.recipe?.schedule.darkAppearanceFrame = kf.time
+                            store.markRecipeDirty()
+                            store.showToast(store.t("已设为深色桌面封面", "Set as Dark Cover"))
+                        }
+                        Divider()
                         Button(store.t("重画这一张", "Redraw This Frame")) {
                             store.generateFrames(targetFrameID: kf.id)
                         }

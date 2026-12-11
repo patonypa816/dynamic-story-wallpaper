@@ -272,9 +272,23 @@ func timelineLiveSampling() throws {
     empty.keyframes = []
     #expect(TimelinePlanner.sample(at: 600, in: empty) == nil)
 
-    var single = lighting
-    single.keyframes = [lighting.keyframes[0]]
-    let one = try #require(TimelinePlanner.sample(at: 900, in: single))
+    let single = lighting
+    var singleCopy = single
+    singleCopy.keyframes = [lighting.keyframes[0]]
+    let one = try #require(TimelinePlanner.sample(at: 900, in: singleCopy))
     #expect(one.fromFrameID == "k1")
     #expect(one.weight == 0.0)
+
+    // When holdNightPlateau is false, lighting mode interpolates continuously across all 24 hours
+    var full24 = lighting
+    full24.schedule.holdNightPlateau = false
+    full24.schedule.targetFrameCount = 24
+    let full24At2AM = try #require(TimelinePlanner.sample(at: 2 * 60.0, in: full24))
+    #expect(full24At2AM.fromFrameID == "k3")
+    #expect(full24At2AM.toFrameID == "k1")
+    #expect(full24At2AM.weight > 0.1 && full24At2AM.weight < 0.9)
+
+    let full24Plan = try TimelinePlanner.plan(for: full24)
+    #expect(full24Plan.frames.count == 24)
+    #expect(full24Plan.frames.contains(where: { $0.time.hour == 2 }))
 }

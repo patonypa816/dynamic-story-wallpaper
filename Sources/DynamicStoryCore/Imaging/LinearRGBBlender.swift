@@ -243,35 +243,37 @@ public enum TimelinePlanner {
         let prevTime = times[prevIndex]
         let nextTime = times[nextIndex]
 
-        // Honor pure night plateau when there is an overnight wrap from a night keyframe to day-start.
-        let nightRange = recipe.schedule.nightRange
-        let nightEndMin = Double(nightRange.end.minutesSinceMidnight)
-        let hasKeyframeStrictlyInsideNight = sorted.contains { kf in
-            kf.time != nightRange.start && nightRange.contains(kf.time)
-        }
-        let isNightToDayWrap = (prevTime >= nextTime)
-        if isNightToDayWrap && !hasKeyframeStrictlyInsideNight && nightRange.contains(prevKF.time) && nightEndMin <= nextTime {
-            let currentTOD = TimeOfDay(minutesSinceMidnight: Int(minute.rounded(.down)) % 1440)
-            if nightRange.contains(currentTOD) {
-                return TimelineSample(
-                    minute: minute,
-                    fromFrameID: prevKF.id,
-                    toFrameID: prevKF.id,
-                    weight: 0.0,
-                    activeFrameID: prevKF.id
-                )
+        // Honor pure night plateau when enabled and there is an overnight wrap from a night keyframe to day-start.
+        if recipe.schedule.effectiveHoldNightPlateau {
+            let nightRange = recipe.schedule.nightRange
+            let nightEndMin = Double(nightRange.end.minutesSinceMidnight)
+            let hasKeyframeStrictlyInsideNight = sorted.contains { kf in
+                kf.time != nightRange.start && nightRange.contains(kf.time)
             }
-            if nightEndMin < nextTime && minute >= nightEndMin && minute < nextTime {
-                let linearT = (minute - nightEndMin) / (nextTime - nightEndMin)
-                let clamped = max(0.0, min(1.0, linearT))
-                let smooth = clamped * clamped * (3.0 - 2.0 * clamped)
-                return TimelineSample(
-                    minute: minute,
-                    fromFrameID: prevKF.id,
-                    toFrameID: nextKF.id,
-                    weight: smooth,
-                    activeFrameID: smooth >= 0.5 ? nextKF.id : prevKF.id
-                )
+            let isNightToDayWrap = (prevTime >= nextTime)
+            if isNightToDayWrap && !hasKeyframeStrictlyInsideNight && nightRange.contains(prevKF.time) && nightEndMin <= nextTime {
+                let currentTOD = TimeOfDay(minutesSinceMidnight: Int(minute.rounded(.down)) % 1440)
+                if nightRange.contains(currentTOD) {
+                    return TimelineSample(
+                        minute: minute,
+                        fromFrameID: prevKF.id,
+                        toFrameID: prevKF.id,
+                        weight: 0.0,
+                        activeFrameID: prevKF.id
+                    )
+                }
+                if nightEndMin < nextTime && minute >= nightEndMin && minute < nextTime {
+                    let linearT = (minute - nightEndMin) / (nextTime - nightEndMin)
+                    let clamped = max(0.0, min(1.0, linearT))
+                    let smooth = clamped * clamped * (3.0 - 2.0 * clamped)
+                    return TimelineSample(
+                        minute: minute,
+                        fromFrameID: prevKF.id,
+                        toFrameID: nextKF.id,
+                        weight: smooth,
+                        activeFrameID: smooth >= 0.5 ? nextKF.id : prevKF.id
+                    )
+                }
             }
         }
 
@@ -356,29 +358,26 @@ public enum TimelinePlanner {
 
     private static func buildLightingPlan(recipe: Recipe, sortedKeyframes: [KeyframeSpec]) -> TimelinePlan {
         let targetCount = max(recipe.schedule.targetFrameCount, sortedKeyframes.count)
+        let holdNight = recipe.schedule.effectiveHoldNightPlateau
         let nightStart = recipe.schedule.nightRange.start.minutesSinceMidnight
         let nightEnd = recipe.schedule.nightRange.end.minutesSinceMidnight
 
-        // Determine active daytime span where lighting transitions occur (e.g. 08:00 -> 20:00).
-        let activeStart: Int
-        let activeDuration: Int
-        if nightStart == nightEnd {
-            activeStart = 0
-            activeDuration = 1440
-        } else if nightStart > nightEnd {
-            activeStart = nightEnd
-            activeDuration = nightStart - nightEnd
-        } else {
-            activeStart = nightEnd
-            activeDuration = (1440 - nightEnd) + nightStart
-        }
-
-        // Generate `targetCount` sample times spanning [activeStart, activeStart + activeDuration] inclusive.
-        // The last slot lands on `nightStart` (pure night plateau reused until `nightEnd`).
+        // Determine active span: full 24h cycle when night plateau is disabled, or daytime span when enabled.
+        let useFull24h = !holdNight || (nightStart == nightEnd)
         var sampleMinutes: [Int] = []
         if targetCount == 1 {
-            sampleMinutes = [activeStart]
+            sampleMinutes = [useFull24h ? 0 : nightEnd]
+        } else if useFull24h {
+            let step = 1440.0 / Double(targetCount)
+            for i in 0..<targetCount {
+                let raw = Int((Double(i) * step).rounded())
+                sampleMinutes.append(((raw % 1440) + 1440) % 1440)
+            }
         } else {
+            let activeStart = nightEnd
+            let activeDuration = nightStart > nightEnd
+                ? (nightStart - nightEnd)
+                : ((1440 - nightEnd) + nightStart)
             let step = Double(activeDuration) / Double(targetCount - 1)
             for i in 0..<targetCount {
                 let raw = Int((Double(activeStart) + Double(i) * step).rounded())
