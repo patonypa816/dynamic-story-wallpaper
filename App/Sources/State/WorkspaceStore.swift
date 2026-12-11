@@ -85,6 +85,8 @@ final class WorkspaceStore {
     var qaReport: QAReport?
     var lastPackResult: PackResult?
     var credentialStatuses: [CredentialStatus] = []
+    var credentialVerifications: [CredentialAccount: CredentialVerificationResult] = [:]
+    var verifyingAccounts: Set<CredentialAccount> = []
 
     // UI feedback & busy state
     var isBusy: Bool = false
@@ -877,18 +879,81 @@ final class WorkspaceStore {
         do {
             try keychainStore.setSecret(secret, for: account)
             refreshCredentialStatuses()
-            let msg = t("已安全保存至本机钥匙串", "Saved securely to macOS Keychain")
-            showToast(msg)
-            showSettingsFeedback(msg, isError: false)
+            credentialVerifications.removeValue(forKey: account)
+            showSettingsFeedback(t("已写入钥匙串，正在验证是否生效...", "Saved to Keychain, verifying..."), isError: false)
+            verifyCredential(for: account, announceToast: true)
         } catch {
             errorMessage = error.localizedDescription
             showSettingsFeedback(error.localizedDescription, isError: true)
         }
     }
 
+    func verifyCredential(for account: CredentialAccount, announceToast: Bool = false) {
+        guard !verifyingAccounts.contains(account) else { return }
+        let resolver = CredentialResolver(store: keychainStore)
+        guard let secret = try? resolver.resolve(for: account) else {
+            credentialVerifications[account] = CredentialVerificationResult(
+                account: account,
+                state: .unconfigured,
+                message: t("未配置密钥", "No API key configured.")
+            )
+            return
+        }
+
+        let baseURLOverride: String?
+        switch account {
+        case .gemini:
+            baseURLOverride = recipe?.providers?.imageProvider.baseURL
+        case .storyteller:
+            baseURLOverride = recipe?.providers?.storyteller?.baseURL
+        case .openai:
+            baseURLOverride = nil
+        }
+
+        verifyingAccounts.insert(account)
+        Task {
+            let result = await CredentialValidator.verify(
+                account: account,
+                apiKey: secret,
+                baseURLOverride: baseURLOverride
+            )
+            self.verifyingAccounts.remove(account)
+            self.credentialVerifications[account] = result
+
+            if announceToast {
+                switch result.state {
+                case .valid:
+                    let msText = result.latencyMs.map { " (\($0) ms)" } ?? ""
+                    let msg = self.t("密钥验证通过，已生效\(msText)", "API key verified and active\(msText)")
+                    self.showToast(msg)
+                    self.showSettingsFeedback(msg, isError: false)
+                case .invalid:
+                    let msg = self.t("密钥已保存但验证未通过，请检查是否复制完整", "Key saved, but authentication failed")
+                    self.showSettingsFeedback(msg, isError: true)
+                case .networkError:
+                    let msg = self.t("密钥已保存，但网络连接失败（请检查网络或代理）", "Key saved, but network check failed")
+                    self.showSettingsFeedback(msg, isError: true)
+                case .unconfigured:
+                    break
+                }
+            }
+        }
+    }
+
+    func verifyConfiguredCredentialsIfNeeded() {
+        refreshCredentialStatuses()
+        for status in credentialStatuses where status.configured {
+            if credentialVerifications[status.account] == nil && !verifyingAccounts.contains(status.account) {
+                verifyCredential(for: status.account, announceToast: false)
+            }
+        }
+    }
+
     func deleteKeychainSecret(for account: CredentialAccount) {
         do {
             try keychainStore.deleteSecret(for: account)
+            credentialVerifications.removeValue(forKey: account)
+            verifyingAccounts.remove(account)
             refreshCredentialStatuses()
             let msg = t("已从本机钥匙串清除密钥", "Removed key from macOS Keychain")
             showToast(msg)

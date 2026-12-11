@@ -91,7 +91,7 @@ enum CommandRouter {
             case "validate":
                 try runValidate(rest)
             case "auth":
-                try runAuth(rest)
+                try await runAuth(rest)
             case "storyboard":
                 try await runStoryboard(rest)
             case "generate":
@@ -227,12 +227,12 @@ enum CommandRouter {
         }
     }
 
-    private static func runAuth(_ raw: [String]) throws {
+    private static func runAuth(_ raw: [String]) async throws {
         guard let action = raw.first else {
             throw CLIFailure(
                 code: "MISSING_ARGUMENT",
-                message: "Auth subcommand required: status | set | delete.",
-                hint: "Run `dsw auth status --json` or `dsw auth set gemini`."
+                message: "Auth subcommand required: status | set | verify | delete.",
+                hint: "Run `dsw auth status --json`, `dsw auth set gemini`, or `dsw auth verify gemini --json`."
             )
         }
         let rest = Array(raw.dropFirst())
@@ -289,6 +289,56 @@ enum CommandRouter {
                 asJSON: parsed.asJSON
             ) {
                 "Stored API key for '\(account.rawValue)' securely in macOS Keychain."
+            }
+
+        case "verify":
+            let accounts: [CredentialAccount]
+            if let accRaw = parsed.positionals.first {
+                guard let single = CredentialAccount(rawValue: accRaw) else {
+                    throw CLIFailure(
+                        code: "INVALID_ACCOUNT",
+                        message: "Specify a valid account: gemini | storyteller | openai.",
+                        hint: "Example: dsw auth verify gemini --json"
+                    )
+                }
+                accounts = [single]
+            } else {
+                accounts = CredentialAccount.allCases.filter { resolver.status(for: $0).configured }
+            }
+
+            var results: [CredentialVerificationResult] = []
+            for account in accounts {
+                if let secret = try? resolver.resolve(for: account) {
+                    let res = await CredentialValidator.verify(account: account, apiKey: secret)
+                    results.append(res)
+                } else {
+                    results.append(CredentialVerificationResult(
+                        account: account,
+                        state: .unconfigured,
+                        message: "Not configured."
+                    ))
+                }
+            }
+
+            struct AuthVerifyPayload: Codable, Sendable {
+                let allValid: Bool
+                let results: [CredentialVerificationResult]
+            }
+            let allValid = !results.isEmpty && results.allSatisfy { $0.state == .valid }
+            CLIOutput.emitSuccess(
+                command: "auth",
+                payload: AuthVerifyPayload(allValid: allValid, results: results),
+                asJSON: parsed.asJSON
+            ) {
+                if results.isEmpty {
+                    return "No configured API keys to verify."
+                }
+                return results.map { r in
+                    "\(r.account.rawValue): [\(r.state.rawValue)] \(r.message)"
+                }.joined(separator: "\n")
+            }
+            if !allValid {
+                exit(1)
             }
 
         case "delete":

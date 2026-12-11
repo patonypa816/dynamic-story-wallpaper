@@ -203,3 +203,23 @@ func storytellerParsesFencedJSON() async throws {
     #expect(draft.title == "Rainy Bookstore Cat")
     #expect(RecipeValidator.validate(draft).isValid)
 }
+
+@Test("CredentialValidator verifies Gemini/OpenAI keys without leaking secrets")
+func credentialValidatorChecks() async throws {
+    let okTransport = MockHTTPTransport { req in
+        #expect(req.httpMethod == "GET")
+        #expect(req.value(forHTTPHeaderField: "x-goog-api-key") == "valid-key-abc")
+        return HTTPResponseData(statusCode: 200, body: Data("{\"models\":[]}".utf8))
+    }
+    let okResult = await CredentialValidator.verify(account: .gemini, apiKey: "valid-key-abc", transport: okTransport)
+    #expect(okResult.state == .valid)
+    #expect(okResult.httpStatusCode == 200)
+
+    let badTransport = MockHTTPTransport { _ in
+        HTTPResponseData(statusCode: 403, body: Data("API key bad-key-secret is invalid".utf8))
+    }
+    let badResult = await CredentialValidator.verify(account: .gemini, apiKey: "bad-key-secret", transport: badTransport)
+    #expect(badResult.state == .invalid)
+    #expect(badResult.httpStatusCode == 403)
+    #expect(!badResult.message.contains("bad-key-secret"))
+}

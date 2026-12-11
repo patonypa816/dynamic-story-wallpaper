@@ -25,7 +25,7 @@ struct SettingsView: View {
                 }
                 .tag(SettingsTab.keys)
         }
-        .frame(width: 560, height: store.selectedSettingsTab == .keys ? 510 : 380)
+        .frame(width: 580, height: store.selectedSettingsTab == .keys ? 560 : 380)
         .animation(.snappy(duration: 0.2), value: store.selectedSettingsTab)
         .overlay(alignment: .bottom) {
             if let msg = store.settingsStatusMessage {
@@ -45,7 +45,7 @@ struct SettingsView: View {
             }
         }
         .onAppear {
-            store.refreshCredentialStatuses()
+            store.verifyConfiguredCredentialsIfNeeded()
         }
     }
 
@@ -104,7 +104,7 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
     }
 
-    // MARK: - API Keys Tab (Local macOS Keychain)
+    // MARK: - API Keys Tab (Local macOS Keychain + Live Verification)
 
     private var keysTab: some View {
         Form {
@@ -136,18 +136,23 @@ struct SettingsView: View {
         placeholder: String
     ) -> some View {
         let status = store.credentialStatuses.first(where: { $0.account == account })
+        let isConfigured = status?.configured ?? false
+        let isVerifying = store.verifyingAccounts.contains(account)
+        let verification = store.credentialVerifications[account]
+
         return Section {
             LabeledContent(store.t("当前状态", "Status")) {
-                if let status, status.configured {
-                    let src = status.environmentVariable.map {
-                        store.t("环境变量 (\($0))", "Env (\($0))")
-                    } ?? store.t("macOS 钥匙串", "macOS Keychain")
-                    Label(store.t("已配置 · \(src)", "Configured · \(src)"), systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                } else {
-                    Text(store.t("未配置", "Not Configured"))
-                        .foregroundStyle(.secondary)
-                }
+                statusBadge(
+                    status: status,
+                    isVerifying: isVerifying,
+                    verification: verification
+                )
+            }
+
+            if let verification, verification.state == .invalid || verification.state == .networkError {
+                Text(humanVerificationHint(verification))
+                    .font(.caption)
+                    .foregroundStyle(verification.state == .invalid ? .red : .orange)
             }
 
             HStack(spacing: 8) {
@@ -160,24 +165,140 @@ struct SettingsView: View {
                 }
                 .studioPrimaryButton()
                 .controlSize(.small)
-                .disabled(input.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(input.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isVerifying)
+
+                if isConfigured {
+                    Button(store.t("验证", "Verify")) {
+                        store.verifyCredential(for: account, announceToast: true)
+                    }
+                    .studioSecondaryButton()
+                    .controlSize(.small)
+                    .disabled(isVerifying)
+                }
 
                 Button(store.t("清除", "Clear"), role: .destructive) {
                     store.deleteKeychainSecret(for: account)
                 }
                 .studioSecondaryButton()
                 .controlSize(.small)
-                .disabled(status?.source != .keychain)
+                .disabled(status?.source != .keychain || isVerifying)
             }
         } header: {
             Text(store.credentialDisplayName(account))
         } footer: {
             if account == .gemini {
                 Text(store.t(
-                    "密钥仅保存在你本机 macOS 钥匙串并与 dsw CLI 共享，绝不写入配方或上传。",
-                    "Stored locally in your macOS Login Keychain and shared with the dsw CLI. Never written to recipes."
+                    "保存后会自动调用免费只读接口验证是否生效（不消耗生图额度）。密钥仅保存在本机 macOS 钥匙串并与 dsw CLI 共享。",
+                    "Automatically verifies via a free read-only check after saving (zero image quota used). Keys stay strictly in macOS Login Keychain."
                 ))
             }
+        }
+    }
+
+    @ViewBuilder
+    private func statusBadge(
+        status: CredentialStatus?,
+        isVerifying: Bool,
+        verification: CredentialVerificationResult?
+    ) -> some View {
+        let sourceLabel: String = {
+            if let env = status?.environmentVariable {
+                return store.t("环境变量 \(env)", "Env \(env)")
+            }
+            return store.t("钥匙串", "Keychain")
+        }()
+
+        if isVerifying {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(store.t("正在验证...", "Verifying..."))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+        } else if status?.configured != true {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.secondary.opacity(0.45))
+                    .frame(width: 7, height: 7)
+                Text(store.t("未配置", "Not Configured"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if let verification {
+            switch verification.state {
+            case .valid:
+                let latency = verification.latencyMs.map { " · \($0) ms" } ?? ""
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                    Text(store.t("已生效", "Active"))
+                        .fontWeight(.semibold)
+                    Text("· \(sourceLabel)\(latency)")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                .foregroundStyle(.green)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(Color.green.opacity(0.14), in: Capsule())
+
+            case .invalid:
+                HStack(spacing: 5) {
+                    Image(systemName: "xmark.circle.fill")
+                    Text(store.t("未通过验证", "Invalid Key"))
+                        .fontWeight(.semibold)
+                }
+                .font(.caption)
+                .foregroundStyle(.red)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(Color.red.opacity(0.14), in: Capsule())
+
+            case .networkError:
+                HStack(spacing: 5) {
+                    Image(systemName: "wifi.exclamationmark")
+                    Text(store.t("连接失败", "Network Error"))
+                        .fontWeight(.semibold)
+                }
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(Color.orange.opacity(0.14), in: Capsule())
+
+            case .unconfigured:
+                Text(store.t("未配置", "Not Configured"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            HStack(spacing: 5) {
+                Image(systemName: "key.fill")
+                Text(store.t("已保存 · \(sourceLabel)", "Saved · \(sourceLabel)"))
+            }
+            .font(.caption)
+            .foregroundStyle(.blue)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(Color.blue.opacity(0.12), in: Capsule())
+        }
+    }
+
+    private func humanVerificationHint(_ result: CredentialVerificationResult) -> String {
+        switch result.state {
+        case .invalid:
+            let code = result.httpStatusCode.map { "（HTTP \($0)）" } ?? ""
+            return store.t(
+                "接口拒绝了该密钥\(code)，请检查是否复制完整、未过期或已开通权限。",
+                "API rejected this key (HTTP \(result.httpStatusCode ?? 0)). Please verify it is complete and active."
+            )
+        case .networkError:
+            return store.t(
+                "无法连接接口，请检查本机网络或代理设置后点「验证」重试。",
+                "Could not reach the API endpoint. Check your network/proxy and click Verify to retry."
+            )
+        default:
+            return result.message
         }
     }
 }
