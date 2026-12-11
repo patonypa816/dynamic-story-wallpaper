@@ -32,7 +32,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $store.showExportSheet) {
             ExportSheetView(store: store)
-                .frame(width: 560, height: 540)
+                .frame(width: 560, height: 620)
         }
         .onAppear {
             if store.pendingAutoOpenSettings {

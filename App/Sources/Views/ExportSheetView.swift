@@ -63,6 +63,19 @@ struct ExportSheetView: View {
                         Text(store.t("导出为 macOS 原生动态壁纸文件（.heic），设为桌面后完全由系统原生驱动，零后台耗电。", "Exports a native macOS dynamic wallpaper (.heic) with zero background processes and zero battery drain."))
                     }
 
+                    if !store.sortedKeyframes.isEmpty {
+                        Section {
+                            StaticCoversPreviewGrid(store: store)
+                        } header: {
+                            Text(store.t("静态外观与访达封面", "Static & Finder Covers"))
+                        } footer: {
+                            Text(store.t(
+                                "仅当系统设为「浅色(静态)」「深色(静态)」或访达显示文件图标时展示这两张图，不影响全天动态切换。",
+                                "Only shown when macOS uses Light/Dark Still mode or for Finder thumbnails; does not affect dynamic playback."
+                            ))
+                        }
+                    }
+
                     if let result = store.lastPackResult {
                         Section {
                             LabeledContent(store.t("文件名", "File")) {

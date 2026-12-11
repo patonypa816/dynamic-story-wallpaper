@@ -287,18 +287,6 @@ struct InspectorPanelView: View {
     }
 
     @ViewBuilder
-    private func coverOptionLabel(index: Int, frame: KeyframeSpec, driver: ScheduleDriver) -> some View {
-        if driver == .solar {
-            Label(
-                "\(store.solarPhaseLabel(frame.effectiveSolarPhase)) (\(frame.time.formatted))",
-                systemImage: store.solarPhaseIcon(frame.effectiveSolarPhase)
-            )
-        } else {
-            Text("#\(index) · \(frame.time.formatted)")
-        }
-    }
-
-    @ViewBuilder
     private var projectInspectorForm: some View {
         if let recipe = store.recipe {
             let sortedFrames = store.sortedKeyframes
@@ -373,52 +361,6 @@ struct InspectorPanelView: View {
                             .pickerStyle(.segmented)
                         }
                     }
-                } header: {
-                    Text(store.t("壁纸模式", "Wallpaper Mode"))
-                } footer: {
-                    Text(recipe.schedule.effectiveDriver == .solar
-                         ? store.t("随日出日落：系统将根据你所在城市一年四季的真实天色自动切换，无需后台常驻。", "Solar mode follows your local city's real sunrise and sunset all year with zero battery drain.")
-                         : store.t("按 24 小时：严格按照你设定的时间表切换画面，适合有明确作息节奏的故事壁纸。", "24-hour clock switches strictly on your chosen timetable."))
-                }
-
-                Section {
-                    if !sortedFrames.isEmpty {
-                        Picker(store.t("浅色桌面封面", "Light Cover"), selection: Binding(
-                            get: {
-                                closestKeyframe(to: recipe.schedule.lightAppearanceFrame, in: sortedFrames)?.id
-                                    ?? sortedFrames[0].id
-                            },
-                            set: { selectedID in
-                                guard let kf = sortedFrames.first(where: { $0.id == selectedID }),
-                                      store.recipe?.schedule.lightAppearanceFrame != kf.time else { return }
-                                store.recipe?.schedule.lightAppearanceFrame = kf.time
-                                store.markRecipeDirty()
-                            }
-                        )) {
-                            ForEach(Array(sortedFrames.enumerated()), id: \.element.id) { idx, kf in
-                                coverOptionLabel(index: idx + 1, frame: kf, driver: recipe.schedule.effectiveDriver)
-                                    .tag(kf.id)
-                            }
-                        }
-
-                        Picker(store.t("深色桌面封面", "Dark Cover"), selection: Binding(
-                            get: {
-                                closestKeyframe(to: recipe.schedule.darkAppearanceFrame, in: sortedFrames)?.id
-                                    ?? sortedFrames[sortedFrames.count - 1].id
-                            },
-                            set: { selectedID in
-                                guard let kf = sortedFrames.first(where: { $0.id == selectedID }),
-                                      store.recipe?.schedule.darkAppearanceFrame != kf.time else { return }
-                                store.recipe?.schedule.darkAppearanceFrame = kf.time
-                                store.markRecipeDirty()
-                            }
-                        )) {
-                            ForEach(Array(sortedFrames.enumerated()), id: \.element.id) { idx, kf in
-                                coverOptionLabel(index: idx + 1, frame: kf, driver: recipe.schedule.effectiveDriver)
-                                    .tag(kf.id)
-                            }
-                        }
-                    }
 
                     if recipe.mode == .lighting && recipe.schedule.effectiveDriver == .time {
                         Toggle(
@@ -459,19 +401,11 @@ struct InspectorPanelView: View {
                         }
                     }
                 } header: {
-                    Text(store.t("静态外观封面", "Static Covers"))
+                    Text(store.t("壁纸模式", "Wallpaper Mode"))
                 } footer: {
-                    if recipe.mode == .lighting && recipe.schedule.effectiveDriver == .time {
-                        Text(store.t(
-                            "浅/深色封面用于系统静态外观及访达预览。开启夜间静止可在深夜复用同一帧以缩小文件；若含午夜星空等变化请关闭。",
-                            "Covers are used for macOS static appearance and Finder thumbnails. Turn off Hold Night Static if you have midnight/aurora transitions."
-                        ))
-                    } else {
-                        Text(store.t(
-                            "当系统关闭动态或设为浅/深色静态外观时，将固定展示你选中的这两张封面（也可在左侧右键快捷设置）。",
-                            "Shown when macOS uses static Light/Dark appearance or Finder thumbnails (also settable via right-click in the sidebar)."
-                        ))
-                    }
+                    Text(recipe.schedule.effectiveDriver == .solar
+                         ? store.t("随日出日落：系统将根据你所在城市一年四季的真实天色自动切换，无需后台常驻。", "Solar mode follows your local city's real sunrise and sunset all year with zero battery drain.")
+                         : store.t("按 24 小时：按每一幕设定的具体时间切换；如含午夜星空变化，可关闭「夜间保持画面静止」。", "24-hour clock follows each moment's exact time. Turn off Hold Night Static for midnight/aurora transitions."))
                 }
 
                 Section {
@@ -571,6 +505,21 @@ struct InspectorPanelView: View {
                     }
                 } header: {
                     Text(store.t("AI 灵感助手", "AI Storyboard Helper"))
+                }
+
+                if !sortedFrames.isEmpty {
+                    Section {
+                        StaticCoversPreviewGrid(store: store) { frame in
+                            store.selectFrame(frame)
+                        }
+                    } header: {
+                        Text(store.t("静态外观与访达封面", "Static & Finder Covers"))
+                    } footer: {
+                        Text(store.t(
+                            "仅当系统设为「浅色(静态)」「深色(静态)」或访达显示文件缩略图时生效，不影响全天动态切换。",
+                            "Only used when macOS is set to Light/Dark Still mode or for Finder thumbnails; does not affect dynamic playback."
+                        ))
+                    }
                 }
 
                 Section {
