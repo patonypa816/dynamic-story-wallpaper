@@ -1,0 +1,159 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import DynamicStoryCore
+
+private func makeSyntheticScene(
+    width: Int = 320,
+    height: Int = 180,
+    shiftX: Int = 0,
+    shiftY: Int = 0,
+    brightness: CGFloat = 1.0,
+    corruptStructure: Bool = false
+) throws -> CGImage {
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: ImageCodec.srgbColorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        throw ImagingError.failedToCreateContext(width, height)
+    }
+
+    // Background sky
+    ctx.setFillColor(CGColor(red: 0.15 * brightness, green: 0.25 * brightness, blue: 0.45 * brightness, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    if corruptStructure {
+        // Completely unrelated diagonal stripes to simulate structural drift
+        ctx.setFillColor(CGColor(red: 0.9, green: 0.1, blue: 0.2, alpha: 1))
+        for i in stride(from: 0, to: width, by: 24) {
+            ctx.fill(CGRect(x: i, y: (i * 3) % height, width: 10, height: 60))
+        }
+    } else {
+        // Distinct architectural rectangles shifted by (shiftX, shiftY) in top-left image coordinates
+        let cgShiftY = -shiftY
+        ctx.setFillColor(CGColor(red: 0.85 * brightness, green: 0.70 * brightness, blue: 0.40 * brightness, alpha: 1))
+        ctx.fill(CGRect(x: 50 + shiftX, y: 30 + cgShiftY, width: 70, height: 100))
+
+        ctx.setFillColor(CGColor(red: 0.30 * brightness, green: 0.80 * brightness, blue: 0.55 * brightness, alpha: 1))
+        ctx.fill(CGRect(x: 170 + shiftX, y: 50 + cgShiftY, width: 90, height: 70))
+
+        ctx.setFillColor(CGColor(red: 0.95 * brightness, green: 0.95 * brightness, blue: 0.95 * brightness, alpha: 1))
+        ctx.fillEllipse(in: CGRect(x: 120 + shiftX, y: 110 + cgShiftY, width: 32, height: 32))
+    }
+
+    guard let img = ctx.makeImage() else {
+        throw ImagingError.failedToCreateImage
+    }
+    return img
+}
+
+@Test("LinearRGBBlender preserves physically brighter linear midpoint than naive sRGB")
+func linearRGBBlendAccuracy() throws {
+    let black = PixelBuffer(width: 4, height: 4, rgba: Array(repeating: 0, count: 4 * 4 * 4))
+    let whiteBytes = [UInt8](repeating: 255, count: 4 * 4 * 4)
+    let white = PixelBuffer(width: 4, height: 4, rgba: whiteBytes)
+
+    let mid = try LinearRGBBlender.blend(black, white, weight: 0.5)
+    let midBuf = try ImageCodec.decodeToPixelBuffer(mid)
+    // Linear 0.5 corresponds to ~188 in sRGB (naive sRGB would produce ~128).
+    let r = midBuf.rgba[0]
+    #expect(r >= 184 && r <= 191)
+}
+
+@Test("AlignmentQAEngine classifies aligned, small rigid shift, auto-align, and structural rejection")
+func alignmentQATieredPolicy() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("dsw-qa-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let ws = try ProjectWorkspace.initialize(at: tempDir, title: "QA Test", mode: .lighting)
+    let recipe = try ws.loadRecipe()
+
+    let anchorImg = try makeSyntheticScene(shiftX: 0, shiftY: 0, brightness: 1.0)
+    let alignedDimImg = try makeSyntheticScene(shiftX: 0, shiftY: 0, brightness: 0.55)
+    let shiftedImg = try makeSyntheticScene(shiftX: 3, shiftY: -2, brightness: 0.8)
+    let driftedImg = try makeSyntheticScene(corruptStructure: true)
+
+    _ = try ws.saveFrameImage(try ImageCodec.encodePNG(anchorImg), for: recipe.keyframes[0].id)
+    _ = try ws.saveFrameImage(try ImageCodec.encodePNG(alignedDimImg), for: recipe.keyframes[1].id)
+    _ = try ws.saveFrameImage(try ImageCodec.encodePNG(shiftedImg), for: recipe.keyframes[2].id)
+    _ = try ws.saveFrameImage(try ImageCodec.encodePNG(driftedImg), for: recipe.keyframes[3].id)
+
+    let reportNoFix = try AlignmentQAEngine.evaluate(workspace: ws, autoAlign: false)
+    #expect(!reportNoFix.passed)
+    #expect(reportNoFix.frames[0].status == .passed)
+    #expect(reportNoFix.frames[1].status == .passed)
+    #expect(reportNoFix.frames[2].status == .needsAutoAlign)
+    #expect(abs(reportNoFix.frames[2].offsetX - 3.0) <= 1.0)
+    #expect(abs(reportNoFix.frames[2].offsetY - (-2.0)) <= 1.0)
+    #expect(reportNoFix.frames[3].status == .rejected)
+
+    // Replace frame 3 with a valid dark scene, then verify auto-align repairs frame 2 & archives original
+    let fixedNight = try makeSyntheticScene(shiftX: 0, shiftY: 0, brightness: 0.35)
+    _ = try ws.saveFrameImage(try ImageCodec.encodePNG(fixedNight), for: recipe.keyframes[3].id)
+
+    let reportAutoFixed = try AlignmentQAEngine.evaluate(workspace: ws, autoAlign: true)
+    #expect(reportAutoFixed.passed)
+    #expect(reportAutoFixed.autoAlignedCount == 1)
+    #expect(reportAutoFixed.frames[2].status == .autoAligned)
+    #expect(try ws.listHistory(for: recipe.keyframes[2].id).count == 1)
+}
+
+@Test("HEICPacker packs lighting and comic pipelines with verifiable apple_desktop:h24 metadata")
+func heicPackAndInspectRoundTrip() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("dsw-heic-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    // 1. Lighting pipeline (4 keyframes -> 12 interpolated frames)
+    let lightingDir = tempDir.appendingPathComponent("lighting", isDirectory: true)
+    let lws = try ProjectWorkspace.initialize(at: lightingDir, title: "Sunset", mode: .lighting)
+    var lRecipe = try lws.loadRecipe()
+    lRecipe.schedule.targetFrameCount = 12
+    try lws.saveRecipe(lRecipe)
+
+    for (idx, kf) in lRecipe.keyframes.enumerated() {
+        let img = try makeSyntheticScene(brightness: 0.4 + 0.2 * CGFloat(idx))
+        _ = try lws.saveFrameImage(try ImageCodec.encodePNG(img), for: kf.id)
+    }
+
+    let lResult = try HEICPacker.pack(workspace: lws)
+    #expect(lResult.frameCount == 12)
+    #expect(lResult.width == 320 && lResult.height == 180)
+    #expect(lResult.inspection.h24 != nil)
+    #expect(lResult.inspection.h24?.lightFrameIndex == 0)
+    #expect((lResult.inspection.h24?.timeEntries.count ?? 0) >= 12)
+
+    // 2. Comic pipeline (8 independent panels, no blending)
+    let comicDir = tempDir.appendingPathComponent("comic", isDirectory: true)
+    let cws = try ProjectWorkspace.initialize(at: comicDir, title: "Cat Comic", mode: .comic)
+    let cRecipe = try cws.loadRecipe()
+    for (idx, kf) in cRecipe.keyframes.enumerated() {
+        // Deliberately shift subjects across panels; comic mode must allow moving characters.
+        let img = try makeSyntheticScene(shiftX: idx * 5, shiftY: 0, brightness: 0.5 + 0.05 * CGFloat(idx))
+        _ = try cws.saveFrameImage(try ImageCodec.encodePNG(img), for: kf.id)
+    }
+
+    let cResult = try HEICPacker.pack(workspace: cws)
+    #expect(cResult.frameCount == cRecipe.keyframes.count)
+    #expect(cResult.inspection.h24?.timeEntries.count ?? 0 >= cRecipe.keyframes.count)
+
+    // 3. Contact sheet & safe-area preview rendering
+    let entries = try cRecipe.keyframes.map { kf in
+        ContactSheetEntry(
+            frameID: kf.id,
+            timeLabel: kf.time.formatted,
+            status: .passed,
+            image: try ImageCodec.loadCGImage(at: cws.resolveFrameURL(for: kf.id)!)
+        )
+    }
+    let sheet = try PreviewRenderer.renderContactSheet(entries: entries, title: cRecipe.title, includeSafeArea: true)
+    #expect(sheet.width == 2400)
+    #expect(sheet.height > 400)
+}
