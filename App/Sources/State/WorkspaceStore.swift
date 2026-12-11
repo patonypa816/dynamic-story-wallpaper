@@ -61,12 +61,42 @@ final class WorkspaceStore {
     var statusBanner: String?
     var errorMessage: String?
     var showSettingsSheet: Bool = false
+    var showInspector: Bool = true
 
     private var playbackTask: Task<Void, Never>?
+    private var bannerDismissTask: Task<Void, Never>?
     private let keychainStore = KeychainCredentialStore()
 
     init() {
         refreshCredentialStatuses()
+        autoOpenCommandLineProjectIfProvided()
+    }
+
+    func showToast(_ message: String) {
+        statusBanner = message
+        errorMessage = nil
+        bannerDismissTask?.cancel()
+        bannerDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled else { return }
+            self?.statusBanner = nil
+        }
+    }
+
+    private func autoOpenCommandLineProjectIfProvided() {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--open"), idx + 1 < args.count {
+            let path = args[idx + 1]
+            if let ws = try? ProjectWorkspace.open(at: URL(fileURLWithPath: path)) {
+                try? loadWorkspace(ws)
+                selectedSection = .review
+            }
+        }
+        if let idx = args.firstIndex(of: "--section"), idx + 1 < args.count {
+            if let sec = StudioSection(rawValue: args[idx + 1]) {
+                selectedSection = sec
+            }
+        }
     }
 
     func t(_ zh: String, _ en: String) -> String {
@@ -158,8 +188,8 @@ final class WorkspaceStore {
         let loaded = try ws.loadRecipe()
         self.workspace = ws
         self.recipe = loaded
-        self.selectedFrameID = loaded.keyframes.first?.id
         self.currentMinute = Double(loaded.schedule.lightAppearanceFrame.minutesSinceMidnight)
+        self.selectedFrameID = self.activeKeyframeAtCurrentTime?.id ?? loaded.keyframes.first?.id
         self.qaReport = nil
         self.lastPackResult = nil
         reloadFromDisk()

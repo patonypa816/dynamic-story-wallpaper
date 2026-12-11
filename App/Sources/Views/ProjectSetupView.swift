@@ -4,115 +4,174 @@ import SwiftUI
 
 struct ProjectSetupView: View {
     @Bindable var store: WorkspaceStore
-    @State private var nightStartText: String = "20:00"
-    @State private var nightEndText: String = "08:00"
-    @State private var lightTimeText: String = "13:30"
-    @State private var darkTimeText: String = "20:00"
     @State private var copiedCLIHint: Bool = false
 
     var body: some View {
         if let recipe = store.recipe {
             Form {
-                Section(store.t("项目基础设置", "Project Basics")) {
-                    TextField(store.t("项目名称", "Project Title"), text: binding(\.title))
-                    Picker(store.t("渲染管线模式", "Pipeline Mode"), selection: Binding(
+                Section {
+                    LabeledContent(store.t("项目名称", "Project Title")) {
+                        TextField(
+                            "",
+                            text: binding(\.title),
+                            prompt: Text(store.t("输入壁纸项目名称", "Wallpaper title"))
+                        )
+                        .studioFormInputField(width: 300)
+                    }
+
+                    Picker(store.t("渲染管线", "Pipeline"), selection: Binding(
                         get: { store.recipe?.mode ?? .lighting },
                         set: { newMode in
                             guard var r = store.recipe else { return }
                             r.mode = newMode
                             if newMode == .comic {
                                 r.schedule.targetFrameCount = r.keyframes.count
-                            } else if r.schedule.targetFrameCount < r.keyframes.count {
+                            } else if r.schedule.targetFrameCount <= r.keyframes.count {
                                 r.schedule.targetFrameCount = max(24, r.keyframes.count)
                             }
                             store.recipe = r
                         }
                     )) {
-                        Text(store.t("光影线（Linear RGB 线性光补帧）", "Lighting Mode (Linear RGB Interpolation)")).tag(WallpaperMode.lighting)
-                        Text(store.t("漫画线（独立分镜切幕，零混叠）", "Comic Mode (Independent Panels, No Blending)")).tag(WallpaperMode.comic)
+                        Text(store.t("光影线", "Lighting")).tag(WallpaperMode.lighting)
+                        Text(store.t("漫画线", "Comic")).tag(WallpaperMode.comic)
                     }
                     .pickerStyle(.segmented)
 
                     if recipe.mode == .lighting {
-                        Stepper(
-                            store.t("目标 HEIC 总帧数：\(recipe.schedule.targetFrameCount)", "Target HEIC Frame Count: \(recipe.schedule.targetFrameCount)"),
-                            value: Binding(
-                                get: { store.recipe?.schedule.targetFrameCount ?? 24 },
-                                set: { store.recipe?.schedule.targetFrameCount = $0 }
-                            ),
-                            in: max(2, recipe.keyframes.count)...96
-                        )
+                        LabeledContent(store.t("导出总帧数", "Target Frames")) {
+                            HStack(spacing: 12) {
+                                Picker("", selection: Binding(
+                                    get: { store.recipe?.schedule.targetFrameCount ?? 24 },
+                                    set: { store.recipe?.schedule.targetFrameCount = $0 }
+                                )) {
+                                    Text("12").tag(12)
+                                    Text("24").tag(24)
+                                    Text("48").tag(48)
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 156)
+
+                                Stepper(
+                                    "\(recipe.schedule.targetFrameCount)",
+                                    value: Binding(
+                                        get: { store.recipe?.schedule.targetFrameCount ?? 24 },
+                                        set: { store.recipe?.schedule.targetFrameCount = $0 }
+                                    ),
+                                    in: max(2, recipe.keyframes.count)...96
+                                )
+                                .monospacedDigit()
+                            }
+                        }
                     } else {
-                        LabeledContent(store.t("目标 HEIC 总帧数", "Target HEIC Frame Count")) {
-                            Text(store.t(
-                                "\(recipe.keyframes.count)（漫画线严格锁定与关键帧数一致）",
-                                "\(recipe.keyframes.count) (locked to keyframe count in comic mode)"
-                            ))
-                            .foregroundStyle(.secondary)
+                        LabeledContent(store.t("导出总帧数", "Target Frames")) {
+                            Text(store.t("\(recipe.keyframes.count) 帧（与分镜数锁定一致）", "\(recipe.keyframes.count) frames (locked to panels)"))
+                                .foregroundStyle(.secondary)
                         }
                     }
+                } header: {
+                    Text(store.t("基本配置", "General"))
+                } footer: {
+                    Text(recipe.mode == .lighting
+                         ? store.t("光影线：使用少量对齐关键帧 + Linear RGB 线性光平滑补帧，夜间平台期自动复用纯夜帧以节省体积。", "Lighting mode interpolates between aligned keyframes in Linear RGB and reuses a single night plateau frame.")
+                         : store.t("漫画线：按时间表独立切幕，严格禁止像素线性混合，杜绝移动角色重影。", "Comic mode switches independent story panels directly with zero pixel blending."))
                 }
 
-                Section(store.t("24 小时作息与浅/深色外观映射", "24-Hour Schedule & Appearance Mapping")) {
-                    HStack {
-                        TextField(store.t("入夜时间 (HH:MM)", "Night Start (HH:MM)"), text: $nightStartText)
-                        TextField(store.t("日出时间 (HH:MM)", "Night End (HH:MM)"), text: $nightEndText)
-                    }
-                    HStack {
-                        TextField(store.t("浅色外观帧时间 (HH:MM)", "Light Appearance (HH:MM)"), text: $lightTimeText)
-                        TextField(store.t("深色外观帧时间 (HH:MM)", "Dark Appearance (HH:MM)"), text: $darkTimeText)
-                    }
-                    Button(store.t("应用作息时间", "Apply Schedule Times")) {
-                        applyScheduleTimes()
-                    }
+                Section {
+                    TimeOfDayPicker(
+                        title: store.t("入夜时间", "Night Starts"),
+                        time: Binding(
+                            get: { store.recipe?.schedule.nightRange.start ?? (try! TimeOfDay(hour: 20, minute: 0)) },
+                            set: { store.recipe?.schedule.nightRange.start = $0 }
+                        )
+                    )
+                    TimeOfDayPicker(
+                        title: store.t("日出时间", "Night Ends"),
+                        time: Binding(
+                            get: { store.recipe?.schedule.nightRange.end ?? (try! TimeOfDay(hour: 8, minute: 0)) },
+                            set: { store.recipe?.schedule.nightRange.end = $0 }
+                        )
+                    )
+                    TimeOfDayPicker(
+                        title: store.t("浅色外观帧", "Light Appearance"),
+                        time: Binding(
+                            get: { store.recipe?.schedule.lightAppearanceFrame ?? (try! TimeOfDay(hour: 13, minute: 30)) },
+                            set: { store.recipe?.schedule.lightAppearanceFrame = $0 }
+                        )
+                    )
+                    TimeOfDayPicker(
+                        title: store.t("深色外观帧", "Dark Appearance"),
+                        time: Binding(
+                            get: { store.recipe?.schedule.darkAppearanceFrame ?? (try! TimeOfDay(hour: 20, minute: 0)) },
+                            set: { store.recipe?.schedule.darkAppearanceFrame = $0 }
+                        )
+                    )
+                } header: {
+                    Text(store.t("24 小时作息", "24-Hour Schedule"))
+                } footer: {
+                    Text(store.t("修改时间后立即生效，按 ⌘S 保存到 project.json。浅/深色外观帧用于 macOS 静态外观与访达封面。", "Changes take effect immediately (⌘S to save). Light/Dark frames map to macOS static appearance and cover thumbnails."))
                 }
 
-                Section(store.t("自有原图参考（可选：用自己的照片或角色卡起步）", "User Reference Assets (Optional Own Photo / Character Sheet)")) {
-                    LabeledContent(store.t("自有母图（Anchor）", "Anchor Photo / Artwork")) {
-                        HStack {
-                            Text(recipe.references?.anchorImage ?? store.t("未导入（由 AI 从零生成）", "None (AI generates from scratch)"))
+                Section {
+                    LabeledContent(store.t("自有母图", "Anchor Photo")) {
+                        HStack(spacing: 10) {
+                            Text(recipe.references?.anchorImage ?? store.t("未导入", "None"))
                                 .foregroundStyle(.secondary)
-                            Button(store.t("导入母图...", "Import Anchor...")) {
+                                .lineLimit(1)
+                            Button(store.t("选择图片...", "Choose...")) {
                                 store.importReference(role: .anchor)
                             }
+                            .studioSecondaryButton()
+                            .controlSize(.small)
                         }
                     }
 
-                    LabeledContent(store.t("角色 / 风格设定卡", "Character / Style Sheets")) {
-                        HStack {
+                    LabeledContent(store.t("角色与风格卡", "Character Sheets")) {
+                        HStack(spacing: 10) {
                             let count = recipe.references?.characterSheets.count ?? 0
-                            Text(count == 0
-                                 ? store.t("未导入", "None")
-                                 : store.t("已导入 \(count) 张", "\(count) file(s)"))
+                            Text(count == 0 ? store.t("未导入", "None") : store.t("已导入 \(count) 张", "\(count) file(s)"))
                                 .foregroundStyle(.secondary)
-                            Button(store.t("添加参考图...", "Add Reference...")) {
+                            Button(store.t("添加参考...", "Add...")) {
                                 store.importReference(role: .characterSheet)
                             }
+                            .studioSecondaryButton()
+                            .controlSize(.small)
                         }
                     }
+                } header: {
+                    Text(store.t("自有参考素材", "Reference Assets"))
+                } footer: {
+                    Text(store.t("可选导入你自己的照片或画作作为母图起步，文件将自动复制到项目的 references 目录中。", "Optionally start from your own photo or character sheet. Files are copied into the project's references folder."))
                 }
 
-                Section(store.t("Gemini 画师模型偏好（API Key 保存在本机钥匙串，不写入配方）", "Gemini Image Model Preferences (BYOK Key stored in Keychain)")) {
-                    TextField(store.t("模型 ID", "Model ID"), text: Binding(
-                        get: { store.recipe?.providers?.imageProvider.model ?? GeminiImageProvider.defaultModel },
-                        set: { value in
-                            ensureProviders()
-                            store.recipe?.providers?.imageProvider.model = value
-                        }
-                    ))
+                Section {
+                    LabeledContent(store.t("生图模型", "Model ID")) {
+                        TextField(
+                            "",
+                            text: Binding(
+                                get: { store.recipe?.providers?.imageProvider.model ?? GeminiImageProvider.defaultModel },
+                                set: { value in
+                                    ensureProviders()
+                                    store.recipe?.providers?.imageProvider.model = value
+                                }
+                            ),
+                            prompt: Text(GeminiImageProvider.defaultModel)
+                        )
+                        .studioFormInputField(width: 300)
+                    }
 
-                    Picker(store.t("接口协议风格", "API Style"), selection: Binding(
+                    Picker(store.t("接口协议", "API Style"), selection: Binding(
                         get: { store.recipe?.providers?.imageProvider.apiStyle ?? .interactions },
                         set: { style in
                             ensureProviders()
                             store.recipe?.providers?.imageProvider.apiStyle = style
                         }
                     )) {
-                        Text(store.t("官方 Interactions API（/v1beta/interactions）", "Official Interactions API (/v1beta/interactions)")).tag(GeminiAPIStyle.interactions)
-                        Text(store.t("经典 generateContent（兼容中转反代）", "Classic generateContent (Proxy compatible)")).tag(GeminiAPIStyle.generateContent)
+                        Text(store.t("官方 Interactions API", "Official Interactions API")).tag(GeminiAPIStyle.interactions)
+                        Text(store.t("经典 generateContent（兼容代理）", "Classic generateContent (Proxy)")).tag(GeminiAPIStyle.generateContent)
                     }
 
-                    Picker(store.t("出图分辨率档位", "Resolution Tier"), selection: Binding(
+                    Picker(store.t("输出分辨率", "Resolution"), selection: Binding(
                         get: { store.recipe?.canvas.imageSize ?? .k2 },
                         set: { store.recipe?.canvas.imageSize = $0 }
                     )) {
@@ -121,35 +180,34 @@ struct ProjectSetupView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                } header: {
+                    Text(store.t("Gemini 模型偏好", "Gemini Model"))
+                } footer: {
+                    Text(store.t("此处仅保存非敏感模型偏好；你的 API Key 单独保存在本机 macOS 钥匙串中，绝不会写入配方文件。", "Only non-secret model preferences are stored here. API keys live exclusively in macOS Login Keychain."))
                 }
 
-                Section(store.t("AI Agent 与 `dsw` CLI 协作集成", "Agent & CLI Integration (`dsw`)")) {
-                    Text(store.t(
-                        "外部 AI Agent 与 `dsw` 命令行工具共用完全相同的项目文件夹与 macOS 钥匙串凭据，支持 Agent 生成后直接回到本审片台微调。",
-                        "External AI agents and the `dsw` CLI operate on the exact same project folder and share macOS Login Keychain credentials."
-                    ))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
-                    HStack {
-                        Text("swift build -c release && cp .build/release/dsw /usr/local/bin/dsw")
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                        Spacer()
-                        Button(copiedCLIHint ? store.t("已复制", "Copied") : store.t("复制 CLI 安装命令", "Copy Install Command")) {
+                Section {
+                    LabeledContent(store.t("安装命令行工具", "Install dsw CLI")) {
+                        Button(copiedCLIHint ? store.t("已复制命令", "Copied") : store.t("复制构建安装命令", "Copy Build Command")) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(
                                 "swift build -c release && cp .build/release/dsw /usr/local/bin/dsw",
                                 forType: .string
                             )
                             copiedCLIHint = true
+                            store.showToast(store.t("已复制 dsw CLI 安装命令", "Copied dsw CLI install command"))
                         }
+                        .studioSecondaryButton()
+                        .controlSize(.small)
                     }
+                } header: {
+                    Text(store.t("AI Agent 与命令行协作", "Agent & CLI Integration"))
+                } footer: {
+                    Text(store.t("外部 AI Agent 与 dsw 命令行直接操作同一项目目录并共享钥匙串，支持 Agent 生成后回到本应用精细审片。", "External AI agents and the dsw CLI share this exact folder and Keychain for seamless human-agent handoff."))
                 }
             }
             .formStyle(.grouped)
-            .onAppear { syncTimeFields() }
-            .onChange(of: store.workspace?.rootURL) { _, _ in syncTimeFields() }
+            .scrollContentBackground(.hidden)
         }
     }
 
@@ -163,29 +221,6 @@ struct ProjectSetupView: View {
     private func ensureProviders() {
         if store.recipe?.providers == nil {
             store.recipe?.providers = ProviderSettings()
-        }
-    }
-
-    private func syncTimeFields() {
-        guard let sched = store.recipe?.schedule else { return }
-        nightStartText = sched.nightRange.start.formatted
-        nightEndText = sched.nightRange.end.formatted
-        lightTimeText = sched.lightAppearanceFrame.formatted
-        darkTimeText = sched.darkAppearanceFrame.formatted
-    }
-
-    private func applyScheduleTimes() {
-        do {
-            let ns = try TimeOfDay(parsing: nightStartText)
-            let ne = try TimeOfDay(parsing: nightEndText)
-            let lf = try TimeOfDay(parsing: lightTimeText)
-            let df = try TimeOfDay(parsing: darkTimeText)
-            store.recipe?.schedule.nightRange = TimeRange(start: ns, end: ne)
-            store.recipe?.schedule.lightAppearanceFrame = lf
-            store.recipe?.schedule.darkAppearanceFrame = df
-            store.saveCurrentRecipe()
-        } catch {
-            store.errorMessage = error.localizedDescription
         }
     }
 }
