@@ -117,25 +117,43 @@ public struct H24TimeEntry: Sendable, Hashable, Codable {
     }
 }
 
+public struct SolarEntry: Sendable, Hashable, Codable {
+    public let frameIndex: Int
+    public let altitude: Double
+    public let azimuth: Double
+
+    public init(frameIndex: Int, altitude: Double, azimuth: Double) {
+        self.frameIndex = frameIndex
+        self.altitude = altitude
+        self.azimuth = azimuth
+    }
+}
+
 public struct TimelinePlan: Sendable, Hashable, Codable {
     public let mode: WallpaperMode
+    public let driver: ScheduleDriver
     public let frames: [RenderFramePlan]
     public let lightAppearanceFrameIndex: Int
     public let darkAppearanceFrameIndex: Int
     public let timeEntries: [H24TimeEntry]
+    public let solarEntries: [SolarEntry]
 
     public init(
         mode: WallpaperMode,
+        driver: ScheduleDriver = .time,
         frames: [RenderFramePlan],
         lightAppearanceFrameIndex: Int,
         darkAppearanceFrameIndex: Int,
-        timeEntries: [H24TimeEntry]
+        timeEntries: [H24TimeEntry],
+        solarEntries: [SolarEntry] = []
     ) {
         self.mode = mode
+        self.driver = driver
         self.frames = frames
         self.lightAppearanceFrameIndex = lightAppearanceFrameIndex
         self.darkAppearanceFrameIndex = darkAppearanceFrameIndex
         self.timeEntries = timeEntries
+        self.solarEntries = solarEntries
     }
 }
 
@@ -182,12 +200,17 @@ public enum TimelinePlanner {
         }
         entries.sort { $0.timeFraction < $1.timeFraction }
 
+        let driver = recipe.schedule.effectiveDriver
+        let solarEntries = buildSolarEntries(frames: frames, keyframesByID: Dictionary(uniqueKeysWithValues: sortedKeyframes.map { ($0.id, $0) }))
+
         return TimelinePlan(
             mode: .comic,
+            driver: driver,
             frames: frames,
             lightAppearanceFrameIndex: 0,
             darkAppearanceFrameIndex: darkIdx,
-            timeEntries: entries
+            timeEntries: entries,
+            solarEntries: solarEntries
         )
     }
 
@@ -269,12 +292,52 @@ public enum TimelinePlanner {
         }
         entries.sort { $0.timeFraction < $1.timeFraction }
 
+        let driver = recipe.schedule.effectiveDriver
+        let solarEntries = buildSolarEntries(frames: reindexed, keyframesByID: Dictionary(uniqueKeysWithValues: sortedKeyframes.map { ($0.id, $0) }))
+
         return TimelinePlan(
             mode: .lighting,
+            driver: driver,
             frames: reindexed,
             lightAppearanceFrameIndex: 0,
             darkAppearanceFrameIndex: darkIdx,
-            timeEntries: entries
+            timeEntries: entries,
+            solarEntries: solarEntries
+        )
+    }
+
+    /// Maps rendered frames onto a smooth, monotonic 360° solar altitude/azimuth curve for `apple_desktop:solar`.
+    private static func buildSolarEntries(
+        frames: [RenderFramePlan],
+        keyframesByID: [String: KeyframeSpec]
+    ) -> [SolarEntry] {
+        // Use explicit SolarPhase coordinates for exact unblended keyframes when distinct,
+        // and smooth sinusoidal solar path for interpolated frames so macOS tracks sunrise/sunset smoothly.
+        let ordered = frames.sorted { $0.time < $1.time }
+        return ordered.map { frame in
+            if frame.fromFrameID == frame.toFrameID,
+               let kf = keyframesByID[frame.fromFrameID],
+               let explicit = kf.solarPhase {
+                let coords = explicit.solarCoordinates
+                return SolarEntry(frameIndex: frame.index, altitude: coords.altitude, azimuth: coords.azimuth)
+            }
+            let coords = smoothSolarCoordinates(for: frame.time)
+            return SolarEntry(frameIndex: frame.index, altitude: coords.altitude, azimuth: coords.azimuth)
+        }
+    }
+
+    /// Smooth mid-latitude equinox solar curve:
+    /// 00:00 -> (a=-32°, z=0°), 06:00 -> (a=0°, z=90°), 12:00 -> (a=+56°, z=180°), 18:00 -> (a=0°, z=270°).
+    public static func smoothSolarCoordinates(for time: TimeOfDay) -> (altitude: Double, azimuth: Double) {
+        let fraction = time.normalizedFraction // 0.0 at 00:00, 0.5 at 12:00
+        let azimuth = (fraction * 360.0).truncatingRemainder(dividingBy: 360.0)
+        // Cosine wave shifted so peak (+56°) occurs near 13:00 (solar noon) and trough (-32°) at 01:00
+        let angle = (fraction - 0.54) * 2.0 * Double.pi
+        let raw = cos(angle)
+        let altitude = raw >= 0 ? (raw * 56.0) : (raw * 32.0)
+        return (
+            altitude: (altitude * 100).rounded() / 100.0,
+            azimuth: (azimuth * 100).rounded() / 100.0
         )
     }
 

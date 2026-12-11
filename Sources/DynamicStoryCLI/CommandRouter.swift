@@ -121,12 +121,12 @@ enum CommandRouter {
     // MARK: - Subcommands
 
     private static func runInit(_ raw: [String]) throws {
-        let parsed = try ParsedArgs.parse(raw, valueOptions: ["--mode", "--title"])
+        let parsed = try ParsedArgs.parse(raw, valueOptions: ["--mode", "--title", "--driver"])
         guard let dirPath = parsed.positionals.first else {
             throw CLIFailure(
                 code: "MISSING_ARGUMENT",
                 message: "Project directory path is required.",
-                hint: "Usage: dsw init <project-dir> --mode <lighting|comic> [--title <name>] [--json]"
+                hint: "Usage: dsw init <project-dir> --mode <lighting|comic> [--driver <time|solar>] [--title <name>] [--json]"
             )
         }
         let modeRaw = parsed.option("--mode") ?? "lighting"
@@ -137,6 +137,14 @@ enum CommandRouter {
                 hint: "Use --mode lighting or --mode comic."
             )
         }
+        let driverRaw = parsed.option("--driver") ?? "time"
+        guard let driver = ScheduleDriver(rawValue: driverRaw) else {
+            throw CLIFailure(
+                code: "INVALID_DRIVER",
+                message: "Unsupported driver '\(driverRaw)'.",
+                hint: "Use --driver time (24h h24) or --driver solar (local sunrise/sunset)."
+            )
+        }
         let dirURL = URL(fileURLWithPath: dirPath).standardizedFileURL
         let title = parsed.option("--title") ?? dirURL.lastPathComponent
         let ws = try ProjectWorkspace.initialize(
@@ -145,11 +153,17 @@ enum CommandRouter {
             mode: mode,
             overwrite: parsed.hasFlag("--overwrite")
         )
+        if driver != .time {
+            var recipe = try ws.loadRecipe()
+            recipe.schedule.driver = driver
+            try ws.saveRecipe(recipe)
+        }
 
         struct InitPayload: Codable, Sendable {
             let projectDirectory: String
             let recipePath: String
             let mode: WallpaperMode
+            let driver: ScheduleDriver
             let title: String
         }
         CLIOutput.emitSuccess(
@@ -158,11 +172,12 @@ enum CommandRouter {
                 projectDirectory: ws.rootURL.path,
                 recipePath: ws.recipeURL.path,
                 mode: mode,
+                driver: driver,
                 title: title
             ),
             asJSON: parsed.asJSON
         ) {
-            "Initialized \(mode.rawValue) project '\(title)' at \(ws.rootURL.path)\nRecipe: \(ws.recipeURL.path)"
+            "Initialized \(mode.rawValue) (\(driver.rawValue)) project '\(title)' at \(ws.rootURL.path)\nRecipe: \(ws.recipeURL.path)"
         }
     }
 
@@ -637,13 +652,15 @@ enum CommandRouter {
         let report = try HEICInspector.inspect(url: URL(fileURLWithPath: filePath))
         CLIOutput.emitSuccess(command: "inspect", payload: report, asJSON: parsed.asJSON) {
             let mb = Double(report.fileSizeBytes) / (1024.0 * 1024.0)
-            let h24Desc: String
-            if let h24 = report.h24 {
-                h24Desc = "apple_desktop:h24 valid (light=\(h24.lightFrameIndex), dark=\(h24.darkFrameIndex), entries=\(h24.timeEntries.count))"
+            let metaDesc: String
+            if let solar = report.solar {
+                metaDesc = "apple_desktop:solar valid (light=\(solar.lightFrameIndex), dark=\(solar.darkFrameIndex), solarEntries=\(solar.solarEntries.count))"
+            } else if let h24 = report.h24 {
+                metaDesc = "apple_desktop:h24 valid (light=\(h24.lightFrameIndex), dark=\(h24.darkFrameIndex), entries=\(h24.timeEntries.count))"
             } else {
-                h24Desc = "apple_desktop:h24 NOT FOUND"
+                metaDesc = "apple_desktop metadata NOT FOUND"
             }
-            return String(format: "%@: %dx%d, %d frames, %.2f MB\n%@", report.filePath, report.width, report.height, report.frameCount, mb, h24Desc)
+            return String(format: "%@: %dx%d, %d frames, %.2f MB\n%@", report.filePath, report.width, report.height, report.frameCount, mb, metaDesc)
         }
     }
 

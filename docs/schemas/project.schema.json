@@ -48,6 +48,12 @@
             "end": { "$ref": "#/$defs/timeOfDay" }
           }
         },
+        "driver": {
+          "type": ["string", "null"],
+          "enum": ["time", "solar", null],
+          "default": "time",
+          "description": "'time' writes apple_desktop:h24 (fixed 24-hour clock); 'solar' writes apple_desktop:solar (follows local sunrise/sunset)."
+        },
         "targetFrameCount": {
           "type": "integer",
           "minimum": 1,
@@ -162,6 +168,11 @@
           "reference": {
             "type": "string",
             "enum": ["anchor", "anchor+prev"]
+          },
+          "solarPhase": {
+            "type": ["string", "null"],
+            "enum": ["dawn", "sunrise", "morning", "noon", "afternoon", "sunset", "dusk", "night", null],
+            "description": "Optional solar stage preset used when schedule.driver is 'solar'."
           },
           "promptOverride": {
             "type": ["string", "null"]

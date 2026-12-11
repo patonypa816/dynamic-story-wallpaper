@@ -15,6 +15,18 @@ public struct H24MetadataInfo: Sendable, Hashable, Codable {
     }
 }
 
+public struct SolarMetadataInfo: Sendable, Hashable, Codable {
+    public let lightFrameIndex: Int
+    public let darkFrameIndex: Int
+    public let solarEntries: [SolarEntry]
+
+    public init(lightFrameIndex: Int, darkFrameIndex: Int, solarEntries: [SolarEntry]) {
+        self.lightFrameIndex = lightFrameIndex
+        self.darkFrameIndex = darkFrameIndex
+        self.solarEntries = solarEntries
+    }
+}
+
 public struct HEICInspectionReport: Sendable, Hashable, Codable {
     public let filePath: String
     public let fileSizeBytes: Int64
@@ -22,6 +34,7 @@ public struct HEICInspectionReport: Sendable, Hashable, Codable {
     public let width: Int
     public let height: Int
     public let h24: H24MetadataInfo?
+    public let solar: SolarMetadataInfo?
 
     public init(
         filePath: String,
@@ -29,7 +42,8 @@ public struct HEICInspectionReport: Sendable, Hashable, Codable {
         frameCount: Int,
         width: Int,
         height: Int,
-        h24: H24MetadataInfo?
+        h24: H24MetadataInfo?,
+        solar: SolarMetadataInfo? = nil
     ) {
         self.filePath = filePath
         self.fileSizeBytes = fileSizeBytes
@@ -37,6 +51,7 @@ public struct HEICInspectionReport: Sendable, Hashable, Codable {
         self.width = width
         self.height = height
         self.h24 = h24
+        self.solar = solar
     }
 }
 
@@ -109,20 +124,40 @@ public enum HEICInspector {
         let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
 
         var h24Info: H24MetadataInfo?
-        if let metadata = CGImageSourceCopyMetadataAtIndex(src, 0, nil),
-           let tag = CGImageMetadataCopyTagWithPath(metadata, nil, "apple_desktop:h24" as CFString),
-           let base64Str = CGImageMetadataTagCopyValue(tag) as? String,
-           let plistData = Data(base64Encoded: base64Str),
-           let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] {
-            let ap = plist["ap"] as? [String: Any]
-            let lightIdx = (ap?["l"] as? Int) ?? 0
-            let darkIdx = (ap?["d"] as? Int) ?? max(0, count - 1)
-            let tiRaw = plist["ti"] as? [[String: Any]] ?? []
-            let entries: [H24TimeEntry] = tiRaw.compactMap { dict in
-                guard let idx = dict["i"] as? Int, let t = dict["t"] as? Double else { return nil }
-                return H24TimeEntry(frameIndex: idx, timeFraction: t)
+        var solarInfo: SolarMetadataInfo?
+
+        if let metadata = CGImageSourceCopyMetadataAtIndex(src, 0, nil) {
+            if let tag = CGImageMetadataCopyTagWithPath(metadata, nil, "apple_desktop:h24" as CFString),
+               let base64Str = CGImageMetadataTagCopyValue(tag) as? String,
+               let plistData = Data(base64Encoded: base64Str),
+               let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] {
+                let ap = plist["ap"] as? [String: Any]
+                let lightIdx = (ap?["l"] as? Int) ?? 0
+                let darkIdx = (ap?["d"] as? Int) ?? max(0, count - 1)
+                let tiRaw = plist["ti"] as? [[String: Any]] ?? []
+                let entries: [H24TimeEntry] = tiRaw.compactMap { dict in
+                    guard let idx = dict["i"] as? Int, let t = dict["t"] as? Double else { return nil }
+                    return H24TimeEntry(frameIndex: idx, timeFraction: t)
+                }
+                h24Info = H24MetadataInfo(lightFrameIndex: lightIdx, darkFrameIndex: darkIdx, timeEntries: entries)
             }
-            h24Info = H24MetadataInfo(lightFrameIndex: lightIdx, darkFrameIndex: darkIdx, timeEntries: entries)
+
+            if let tag = CGImageMetadataCopyTagWithPath(metadata, nil, "apple_desktop:solar" as CFString),
+               let base64Str = CGImageMetadataTagCopyValue(tag) as? String,
+               let plistData = Data(base64Encoded: base64Str),
+               let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] {
+                let ap = plist["ap"] as? [String: Any]
+                let lightIdx = (ap?["l"] as? Int) ?? 0
+                let darkIdx = (ap?["d"] as? Int) ?? max(0, count - 1)
+                let siRaw = plist["si"] as? [[String: Any]] ?? []
+                let entries: [SolarEntry] = siRaw.compactMap { dict in
+                    guard let idx = dict["i"] as? Int,
+                          let a = dict["a"] as? Double,
+                          let z = dict["z"] as? Double else { return nil }
+                    return SolarEntry(frameIndex: idx, altitude: a, azimuth: z)
+                }
+                solarInfo = SolarMetadataInfo(lightFrameIndex: lightIdx, darkFrameIndex: darkIdx, solarEntries: entries)
+            }
         }
 
         return HEICInspectionReport(
@@ -131,7 +166,8 @@ public enum HEICInspector {
             frameCount: count,
             width: firstImg.width,
             height: firstImg.height,
-            h24: h24Info
+            h24: h24Info,
+            solar: solarInfo
         )
     }
 }
@@ -191,7 +227,7 @@ public enum HEICPacker {
             throw HEICError.destinationCreationFailed(destinationURL)
         }
 
-        let metadata = try buildH24Metadata(plan: plan)
+        let metadata = try buildDesktopMetadata(plan: plan)
         let options: CFDictionary = [
             kCGImageDestinationLossyCompressionQuality: max(0.1, min(1.0, compressionQuality)),
         ] as CFDictionary
@@ -242,17 +278,38 @@ public enum HEICPacker {
         )
     }
 
-    private static func buildH24Metadata(plan: TimelinePlan) throws -> CGImageMetadata {
-        let tiArray: [[String: Any]] = plan.timeEntries.map { entry in
-            ["i": entry.frameIndex, "t": entry.timeFraction]
+    private static func buildDesktopMetadata(plan: TimelinePlan) throws -> CGImageMetadata {
+        let tagName: String
+        let plistDict: [String: Any]
+
+        switch plan.driver {
+        case .time:
+            tagName = "h24"
+            let tiArray: [[String: Any]] = plan.timeEntries.map { entry in
+                ["i": entry.frameIndex, "t": entry.timeFraction]
+            }
+            plistDict = [
+                "ap": [
+                    "l": plan.lightAppearanceFrameIndex,
+                    "d": plan.darkAppearanceFrameIndex,
+                ],
+                "ti": tiArray,
+            ]
+
+        case .solar:
+            tagName = "solar"
+            let siArray: [[String: Any]] = plan.solarEntries.map { entry in
+                ["i": entry.frameIndex, "a": entry.altitude, "z": entry.azimuth]
+            }
+            plistDict = [
+                "ap": [
+                    "l": plan.lightAppearanceFrameIndex,
+                    "d": plan.darkAppearanceFrameIndex,
+                ],
+                "si": siArray,
+            ]
         }
-        let plistDict: [String: Any] = [
-            "ap": [
-                "l": plan.lightAppearanceFrameIndex,
-                "d": plan.darkAppearanceFrameIndex,
-            ],
-            "ti": tiArray,
-        ]
+
         let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .binary, options: 0)
         let base64Str = plistData.base64EncodedString()
 
@@ -263,11 +320,11 @@ public enum HEICPacker {
         guard CGImageMetadataRegisterNamespaceForPrefix(metadata, ns, prefix, &err) else {
             throw HEICError.metadataCreationFailed("Namespace registration failed: \(String(describing: err?.takeRetainedValue()))")
         }
-        guard let tag = CGImageMetadataTagCreate(ns, prefix, "h24" as CFString, .string, base64Str as CFString) else {
-            throw HEICError.metadataCreationFailed("Tag creation failed")
+        guard let tag = CGImageMetadataTagCreate(ns, prefix, tagName as CFString, .string, base64Str as CFString) else {
+            throw HEICError.metadataCreationFailed("Tag creation failed for \(tagName)")
         }
-        guard CGImageMetadataSetTagWithPath(metadata, nil, "apple_desktop:h24" as CFString, tag) else {
-            throw HEICError.metadataCreationFailed("Setting tag path failed")
+        guard CGImageMetadataSetTagWithPath(metadata, nil, "apple_desktop:\(tagName)" as CFString, tag) else {
+            throw HEICError.metadataCreationFailed("Setting tag path failed for \(tagName)")
         }
         return metadata
     }

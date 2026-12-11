@@ -157,3 +157,32 @@ func heicPackAndInspectRoundTrip() throws {
     #expect(sheet.width == 2400)
     #expect(sheet.height > 400)
 }
+
+@Test("HEICPacker supports native apple_desktop:solar driver and HEICInspector decodes solar positions")
+func heicSolarRoundTrip() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("dsw-solar-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let ws = try ProjectWorkspace.initialize(at: tempDir, title: "Solar Mountain", mode: .lighting)
+    var recipe = try ws.loadRecipe()
+    recipe.schedule.driver = .solar
+    recipe.schedule.targetFrameCount = 8
+    recipe.keyframes[0].solarPhase = .sunrise
+    recipe.keyframes[1].solarPhase = .noon
+    recipe.keyframes[2].solarPhase = .sunset
+    recipe.keyframes[3].solarPhase = .night
+    try ws.saveRecipe(recipe)
+
+    for (idx, kf) in recipe.keyframes.enumerated() {
+        let img = try makeSyntheticScene(brightness: 0.45 + 0.15 * CGFloat(idx))
+        _ = try ws.saveFrameImage(try ImageCodec.encodePNG(img), for: kf.id)
+    }
+
+    let result = try HEICPacker.pack(workspace: ws)
+    #expect(result.frameCount == 8)
+    #expect(result.inspection.h24 == nil)
+    let solar = try #require(result.inspection.solar)
+    #expect(solar.lightFrameIndex == 0)
+    #expect(solar.solarEntries.count == 8)
+}

@@ -90,18 +90,88 @@ public struct TimeRange: Sendable, Hashable, Codable {
     }
 }
 
+/// How macOS triggers frame transitions for the exported dynamic `.heic`.
+public enum ScheduleDriver: String, Sendable, Hashable, Codable, CaseIterable {
+    /// Fixed 24-hour wall-clock schedule (`apple_desktop:h24`).
+    case time
+    /// Local real sunrise/sunset solar position (`apple_desktop:solar`).
+    case solar
+}
+
+/// Human-friendly solar stage presets mapped to macOS `apple_desktop:solar` altitude/azimuth angles.
+public enum SolarPhase: String, Sendable, Hashable, Codable, CaseIterable {
+    case dawn
+    case sunrise
+    case morning
+    case noon
+    case afternoon
+    case sunset
+    case dusk
+    case night
+
+    /// Standard solar altitude (degrees, -90...90) and azimuth (degrees, 0...360 clockwise from North).
+    public var solarCoordinates: (altitude: Double, azimuth: Double) {
+        switch self {
+        case .dawn:      return (-4.0,  75.0)
+        case .sunrise:   return ( 6.0,  92.0)
+        case .morning:   return (28.0, 122.0)
+        case .noon:      return (58.0, 180.0)
+        case .afternoon: return (30.0, 238.0)
+        case .sunset:    return ( 6.0, 268.0)
+        case .dusk:      return (-6.0, 288.0)
+        case .night:     return (-30.0, 0.0)
+        }
+    }
+
+    /// Representative wall-clock time used for timeline sorting and preview scrubbing.
+    public var defaultTime: TimeOfDay {
+        switch self {
+        case .dawn:      return try! TimeOfDay(hour: 5, minute: 30)
+        case .sunrise:   return try! TimeOfDay(hour: 6, minute: 45)
+        case .morning:   return try! TimeOfDay(hour: 9, minute: 30)
+        case .noon:      return try! TimeOfDay(hour: 12, minute: 30)
+        case .afternoon: return try! TimeOfDay(hour: 15, minute: 30)
+        case .sunset:    return try! TimeOfDay(hour: 18, minute: 0)
+        case .dusk:      return try! TimeOfDay(hour: 19, minute: 15)
+        case .night:     return try! TimeOfDay(hour: 21, minute: 30)
+        }
+    }
+
+    /// Infers a natural solar phase from a 24-hour timestamp when `solarPhase` is not explicitly set.
+    public static func inferred(from time: TimeOfDay) -> SolarPhase {
+        let m = time.minutesSinceMidnight
+        switch m {
+        case 300..<375:  return .dawn      // 05:00 - 06:14
+        case 375..<480:  return .sunrise   // 06:15 - 07:59
+        case 480..<690:  return .morning   // 08:00 - 11:29
+        case 690..<870:  return .noon      // 11:30 - 14:29
+        case 870..<1020: return .afternoon // 14:30 - 16:59
+        case 1020..<1110: return .sunset   // 17:00 - 18:29
+        case 1110..<1185: return .dusk     // 18:30 - 19:44
+        default:         return .night     // 19:45 - 04:59
+        }
+    }
+}
+
 public struct ScheduleConfig: Sendable, Hashable, Codable {
+    public var driver: ScheduleDriver?
     public var nightRange: TimeRange
     public var targetFrameCount: Int
     public var lightAppearanceFrame: TimeOfDay
     public var darkAppearanceFrame: TimeOfDay
 
+    public var effectiveDriver: ScheduleDriver {
+        driver ?? .time
+    }
+
     public init(
+        driver: ScheduleDriver? = .time,
         nightRange: TimeRange,
         targetFrameCount: Int,
         lightAppearanceFrame: TimeOfDay,
         darkAppearanceFrame: TimeOfDay
     ) {
+        self.driver = driver
         self.nightRange = nightRange
         self.targetFrameCount = targetFrameCount
         self.lightAppearanceFrame = lightAppearanceFrame
@@ -162,7 +232,12 @@ public struct KeyframeSpec: Sendable, Hashable, Codable, Identifiable {
     public var light: String
     public var action: String
     public var reference: ReferenceStrategy
+    public var solarPhase: SolarPhase?
     public var promptOverride: String?
+
+    public var effectiveSolarPhase: SolarPhase {
+        solarPhase ?? SolarPhase.inferred(from: time)
+    }
 
     public init(
         id: String,
@@ -170,6 +245,7 @@ public struct KeyframeSpec: Sendable, Hashable, Codable, Identifiable {
         light: String,
         action: String,
         reference: ReferenceStrategy = .anchor,
+        solarPhase: SolarPhase? = nil,
         promptOverride: String? = nil
     ) {
         self.id = id
@@ -177,6 +253,7 @@ public struct KeyframeSpec: Sendable, Hashable, Codable, Identifiable {
         self.light = light
         self.action = action
         self.reference = reference
+        self.solarPhase = solarPhase
         self.promptOverride = promptOverride
     }
 }

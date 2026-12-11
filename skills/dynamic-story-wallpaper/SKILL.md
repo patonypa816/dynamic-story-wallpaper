@@ -37,10 +37,12 @@ Use `dsw` directly if installed on `PATH`, or invoke `swift run dsw` from the re
 
 ### Step A — Initialize & Validate
 ```bash
-dsw init <project-dir> --mode <lighting|comic> --title "<Title>" --json
+dsw init <project-dir> --mode <lighting|comic> [--driver <time|solar>] --title "<Title>" --json
 # Edit <project-dir>/project.json (or call `dsw storyboard` if storyteller LLM is configured)
 dsw validate <project-dir> --json
 ```
+- Use `--driver time` (default) for fixed 24-hour clock schedules (`apple_desktop:h24`).
+- Use `--driver solar` for local sunrise/sunset tracking (`apple_desktop:solar`, ideal for lighting wallpapers).
 
 Keep key subjects inside the macOS safe area in every prompt:
 - Avoid top **10%** (menu bar & MacBook notch), bottom **12%** (Dock), right **8%** (desktop icons), and outer **5% left/right** (`16:10` MacBook display crop zone on a `16:9` canvas).
