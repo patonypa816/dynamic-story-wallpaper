@@ -226,6 +226,29 @@ func timelineLiveSampling() throws {
     #expect(atNineAM.toFrameID == "k1")
     #expect(abs(atNineAM.weight - 0.5) < 0.0001)
 
+    // Night plateau when first keyframe equals nightRange.end (e.g. 08:00) -> holds pure night at 02:00 & 07:59
+    var exactDawnEnd = lighting
+    exactDawnEnd.keyframes[0].time = try TimeOfDay(hour: 8, minute: 0)
+    let exactAtTwoAM = try #require(TimelinePlanner.sample(at: 2 * 60.0, in: exactDawnEnd))
+    #expect(exactAtTwoAM.fromFrameID == "k3")
+    #expect(exactAtTwoAM.toFrameID == "k3")
+    #expect(exactAtTwoAM.weight == 0.0)
+
+    let exactAtSevenFiftyNine = try #require(TimelinePlanner.sample(at: 7 * 60.0 + 59.5, in: exactDawnEnd))
+    #expect(exactAtSevenFiftyNine.fromFrameID == "k3")
+    #expect(exactAtSevenFiftyNine.weight == 0.0)
+
+    let exactAtEight = try #require(TimelinePlanner.sample(at: 8 * 60.0, in: exactDawnEnd))
+    #expect(exactAtEight.fromFrameID == "k1")
+    #expect(exactAtEight.weight == 0.0)
+
+    // Continuity when last keyframe is before nightRange.start (e.g. 18:00): no discontinuous snap at 20:00
+    var earlyLast = lighting
+    earlyLast.keyframes[2].time = try TimeOfDay(hour: 18, minute: 0)
+    let beforeNightStart = try #require(TimelinePlanner.sample(at: 19 * 60.0 + 59.0, in: earlyLast))
+    let atNightStart = try #require(TimelinePlanner.sample(at: 20 * 60.0 + 1.0, in: earlyLast))
+    #expect(atNightStart.weight >= beforeNightStart.weight)
+
     // Negative & >1440 wrap-around safety
     let wrappedNeg = try #require(TimelinePlanner.sample(at: -60.0, in: lighting)) // 23:00
     #expect(wrappedNeg.fromFrameID == "k3")

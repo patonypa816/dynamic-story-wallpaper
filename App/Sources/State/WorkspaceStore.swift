@@ -91,10 +91,13 @@ final class WorkspaceStore {
     var busyMessage: String = ""
     var statusBanner: String?
     var errorMessage: String?
+    var settingsStatusMessage: String?
+    var settingsStatusIsError: Bool = false
 
     private var isSyncingSelectionFromTimeline = false
     private var playbackTask: Task<Void, Never>?
     private var bannerDismissTask: Task<Void, Never>?
+    private var settingsBannerDismissTask: Task<Void, Never>?
     private var autoSaveTask: Task<Void, Never>?
     private let keychainStore = KeychainCredentialStore()
 
@@ -364,9 +367,13 @@ final class WorkspaceStore {
         recordRecentProject(workspace: ws, recipe: loaded)
     }
 
-    func reloadFromDisk() {
+    func reloadFromDisk(forceRecipeReload: Bool = false) {
         guard let ws = workspace else { return }
-        if let diskRecipe = try? ws.loadRecipe(), !hasUnsavedChanges {
+        if forceRecipeReload {
+            autoSaveTask?.cancel()
+            hasUnsavedChanges = false
+        }
+        if let diskRecipe = try? ws.loadRecipe(), forceRecipeReload || !hasUnsavedChanges {
             recipe = diskRecipe
         }
         guard let recipe else { return }
@@ -380,8 +387,10 @@ final class WorkspaceStore {
 
         for kf in recipe.keyframes {
             if let url = ws.resolveFrameURL(for: kf.id) {
-                if let img = NSImage(contentsOf: url) {
-                    loadedImages[kf.id] = img
+                // Pre-decode Retina-crisp 2560px stage preview for locked 120Hz scrubbing & 4x lower RAM
+                // (HEICPacker & AlignmentQAEngine always read the full-resolution originals directly from disk).
+                if let stageImg = Self.makeFastThumbnail(at: url, maxPixelSize: 2560) ?? NSImage(contentsOf: url) {
+                    loadedImages[kf.id] = stageImg
                 }
                 if let thumb = Self.makeFastThumbnail(at: url, maxPixelSize: 280) {
                     loadedThumbs[kf.id] = thumb
@@ -868,9 +877,12 @@ final class WorkspaceStore {
         do {
             try keychainStore.setSecret(secret, for: account)
             refreshCredentialStatuses()
-            showToast(t("已安全保存至本机钥匙串", "Saved securely to macOS Keychain"))
+            let msg = t("已安全保存至本机钥匙串", "Saved securely to macOS Keychain")
+            showToast(msg)
+            showSettingsFeedback(msg, isError: false)
         } catch {
             errorMessage = error.localizedDescription
+            showSettingsFeedback(error.localizedDescription, isError: true)
         }
     }
 
@@ -878,9 +890,23 @@ final class WorkspaceStore {
         do {
             try keychainStore.deleteSecret(for: account)
             refreshCredentialStatuses()
-            showToast(t("已从本机钥匙串清除密钥", "Removed key from macOS Keychain"))
+            let msg = t("已从本机钥匙串清除密钥", "Removed key from macOS Keychain")
+            showToast(msg)
+            showSettingsFeedback(msg, isError: false)
         } catch {
             errorMessage = error.localizedDescription
+            showSettingsFeedback(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func showSettingsFeedback(_ message: String, isError: Bool) {
+        settingsStatusMessage = message
+        settingsStatusIsError = isError
+        settingsBannerDismissTask?.cancel()
+        settingsBannerDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3.5))
+            guard !Task.isCancelled else { return }
+            self?.settingsStatusMessage = nil
         }
     }
 

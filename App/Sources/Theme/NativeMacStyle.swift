@@ -113,7 +113,9 @@ struct TimeOfDayPicker: View {
             },
             set: { newDate in
                 let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
-                if let h = comps.hour, let m = comps.minute, let updated = try? TimeOfDay(hour: h, minute: m) {
+                if let h = comps.hour, let m = comps.minute,
+                   let updated = try? TimeOfDay(hour: h, minute: m),
+                   updated != time {
                     time = updated
                 }
             }

@@ -21,6 +21,17 @@ struct ExportSheetView: View {
                             }
                             .padding(.vertical, 2)
                         }
+                    } else if let err = store.errorMessage {
+                        Section {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                                Text(err)
+                                    .font(.callout)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                            }
+                        }
                     }
 
                     Section {

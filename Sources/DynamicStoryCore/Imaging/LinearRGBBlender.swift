@@ -243,14 +243,14 @@ public enum TimelinePlanner {
         let prevTime = times[prevIndex]
         let nextTime = times[nextIndex]
 
-        // Honor pure night plateau when there is an overnight gap between the night keyframe and day-start.
+        // Honor pure night plateau when there is an overnight wrap from a night keyframe to day-start.
         let nightRange = recipe.schedule.nightRange
         let nightEndMin = Double(nightRange.end.minutesSinceMidnight)
         let hasKeyframeStrictlyInsideNight = sorted.contains { kf in
             kf.time != nightRange.start && nightRange.contains(kf.time)
         }
         let isNightToDayWrap = (prevTime >= nextTime)
-        if isNightToDayWrap && !hasKeyframeStrictlyInsideNight && abs(nightEndMin - nextTime) > 0.5 && nightEndMin < nextTime {
+        if isNightToDayWrap && !hasKeyframeStrictlyInsideNight && nightRange.contains(prevKF.time) && nightEndMin <= nextTime {
             let currentTOD = TimeOfDay(minutesSinceMidnight: Int(minute.rounded(.down)) % 1440)
             if nightRange.contains(currentTOD) {
                 return TimelineSample(
@@ -261,7 +261,7 @@ public enum TimelinePlanner {
                     activeFrameID: prevKF.id
                 )
             }
-            if minute >= nightEndMin && minute < nextTime {
+            if nightEndMin < nextTime && minute >= nightEndMin && minute < nextTime {
                 let linearT = (minute - nightEndMin) / (nextTime - nightEndMin)
                 let clamped = max(0.0, min(1.0, linearT))
                 let smooth = clamped * clamped * (3.0 - 2.0 * clamped)

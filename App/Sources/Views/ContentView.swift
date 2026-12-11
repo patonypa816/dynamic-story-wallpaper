@@ -86,7 +86,7 @@ struct ContentView: View {
     private var studioToolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             Button {
-                store.reloadFromDisk()
+                store.reloadFromDisk(forceRecipeReload: true)
                 store.showToast(store.t("已同步文件夹最新内容", "Synced latest folder contents"))
             } label: {
                 Label(store.t("刷新", "Reload"), systemImage: "arrow.clockwise")
@@ -165,9 +165,12 @@ struct ContentView: View {
                         isDropTargeted: targetedSidebarFrameID == kf.id
                     )
                     .tag(kf.id)
-                    .onTapGesture {
-                        store.selectFrame(kf)
-                    }
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(
+                        TapGesture().onEnded {
+                            store.selectFrame(kf)
+                        }
+                    )
                     .onDrop(of: [.fileURL], isTargeted: Binding(
                         get: { targetedSidebarFrameID == kf.id },
                         set: { targeted in
@@ -272,7 +275,9 @@ struct ContentView: View {
         isDarkCover: Bool,
         isDropTargeted: Bool
     ) -> some View {
-        let qaStatus = store.qaReport?.frames.first(where: { $0.frameID == kf.id })?.status
+        let qaStatus: QAStatus? = (store.recipe?.mode == .lighting)
+            ? store.qaReport?.frames.first(where: { $0.frameID == kf.id })?.status
+            : nil
         let hasImg = store.frameImages[kf.id] != nil
 
         return HStack(spacing: 10) {
@@ -358,16 +363,20 @@ struct ContentView: View {
 
         return VStack(spacing: 12) {
             // Unobstructed Stage Header Bar (never overlaps the wallpaper's Menu Bar / Notch area!)
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 stageContextBadge(recipe: recipe, sample: sample)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
 
                 Toggle(isOn: $store.showSafeAreaOverlay) {
-                    Label(store.t("桌面安全区", "Safe Area"), systemImage: "viewfinder")
+                    Label(store.t("安全区", "Safe Area"), systemImage: "viewfinder")
                         .font(.callout)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .toggleStyle(.switch)
+                .toggleStyle(.button)
+                .buttonStyle(.bordered)
+                .tint(store.showSafeAreaOverlay ? .accentColor : nil)
                 .controlSize(.small)
                 .help(store.t("显示/隐藏菜单栏、刘海、程序坞与 16:10 裁切参考线（⇧⌘G）", "Toggle desktop safe area guides (⇧⌘G)"))
 
@@ -380,6 +389,8 @@ struct ContentView: View {
                     } label: {
                         Label(store.t("对齐检查", "Check"), systemImage: "checkmark.shield")
                             .font(.callout)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -391,6 +402,8 @@ struct ContentView: View {
                     } label: {
                         Label(store.t("自动校准", "Auto-Align"), systemImage: "wand.and.stars")
                             .font(.callout)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -473,7 +486,8 @@ struct ContentView: View {
                 }
 
                 // Crisp Solar / 24-Hour Time Readout
-                let currentTOD = TimeOfDay(minutesSinceMidnight: Int(store.currentMinute.rounded()) % 1440)
+                let clampedMinute = min(1439, max(0, Int(store.currentMinute.rounded(.down))))
+                let currentTOD = TimeOfDay(minutesSinceMidnight: clampedMinute)
                 let inferredPhase = SolarPhase.inferred(from: currentTOD)
                 if driver == .solar {
                     HStack(spacing: 6) {
@@ -506,12 +520,16 @@ struct ContentView: View {
                 }
 
                 // Continuous Real-Time Atmospheric Sky Scrubber (generous horizontal room for precision dragging)
+                let callout = driver == .solar
+                    ? "\(store.solarPhaseLabel(inferredPhase)) · \(currentTOD.formatted)"
+                    : currentTOD.formatted
                 TimelineScrubberView(
                     currentMinute: store.currentMinute,
                     keyframes: store.sortedKeyframes,
                     activeFrameID: sample?.activeFrameID ?? store.selectedFrameID,
                     hasImageForFrame: { store.frameImages[$0] != nil },
                     driver: driver,
+                    scrubCalloutText: callout,
                     onScrub: { newMinute in
                         store.scrub(to: newMinute)
                     }
@@ -1032,24 +1050,31 @@ struct SafeAreaOverlayView: View {
                     .frame(width: max(0, w - cropInset - max(cropInset, iconW)), height: max(0, h - menuH - dockH))
                     .offset(x: cropInset, y: menuH)
 
-                Text(language.t("顶部菜单栏 / 刘海区", "Menu Bar / Notch"))
-                    .font(.caption2.weight(.medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(.black.opacity(0.60), in: Capsule())
-                    .foregroundStyle(.white)
-                    .offset(x: cropInset + 8, y: menuH + 6)
+                HStack(spacing: 8) {
+                    Text(language.t("顶部菜单栏 / 刘海区", "Menu Bar / Notch"))
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.60), in: Capsule())
+                        .foregroundStyle(.white)
 
-                Text(language.t("16:10 裁切边界", "16:10 Crop"))
-                    .font(.caption2.weight(.medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(.black.opacity(0.60), in: Capsule())
-                    .foregroundStyle(Color.green.opacity(0.95))
-                    .offset(x: max(cropInset + 8, w - cropInset - iconW - 96), y: menuH + 6)
+                    Spacer(minLength: 6)
+
+                    Text(language.t("16:10 裁切边界", "16:10 Crop"))
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.60), in: Capsule())
+                        .foregroundStyle(Color.green.opacity(0.95))
+                }
+                .frame(width: max(0, w - cropInset * 2 - 16))
+                .offset(x: cropInset + 8, y: menuH + 6)
 
                 Text(language.t("底部程序坞留白区", "Dock Safe Margin"))
                     .font(.caption2.weight(.medium))
+                    .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(.black.opacity(0.60), in: Capsule())

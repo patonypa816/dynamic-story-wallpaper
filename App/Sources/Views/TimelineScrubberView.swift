@@ -9,6 +9,7 @@ struct TimelineScrubberView: View {
     let activeFrameID: String?
     let hasImageForFrame: (String) -> Bool
     let driver: ScheduleDriver
+    let scrubCalloutText: String
     let onScrub: (Double) -> Void
 
     @State private var isDragging: Bool = false
@@ -22,23 +23,24 @@ struct TimelineScrubberView: View {
             GeometryReader { geo in
                 let horizontalInset = thumbDiameter / 2.0
                 let usableWidth = max(1, geo.size.width - thumbDiameter)
-                let fraction = max(0.0, min(1.0, currentMinute / 1439.0))
+                let fraction = max(0.0, min(1.0, currentMinute / 1440.0))
                 let thumbX = horizontalInset + usableWidth * fraction
+                let calloutX = min(max(thumbX, 42), max(42, geo.size.width - 42))
 
                 ZStack(alignment: .leading) {
-                    // Subtle atmospheric 24h sky rail
+                    // Subtle atmospheric 24h sky rail (adaptive border for both Dark & Light appearance)
                     Capsule()
                         .fill(skyGradient)
                         .frame(height: trackHeight)
                         .overlay(
                             Capsule()
-                                .strokeBorder(.white.opacity(0.18), lineWidth: 0.75)
+                                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
                         )
                         .padding(.horizontal, horizontalInset)
 
                     // Keyframe anchor pips positioned proportionally along the 24h cycle
                     ForEach(keyframes) { kf in
-                        let kfFraction = Double(kf.time.minutesSinceMidnight) / 1439.0
+                        let kfFraction = Double(kf.time.minutesSinceMidnight) / 1440.0
                         let x = horizontalInset + usableWidth * kfFraction
                         let isActive = kf.id == activeFrameID
                         let hasImage = hasImageForFrame(kf.id)
@@ -48,7 +50,7 @@ struct TimelineScrubberView: View {
                             .overlay(
                                 Circle()
                                     .strokeBorder(
-                                        isActive ? Color.accentColor : Color.white.opacity(0.85),
+                                        isActive ? Color.accentColor : Color.white.opacity(0.88),
                                         lineWidth: isActive ? 2 : 1.2
                                     )
                             )
@@ -62,7 +64,7 @@ struct TimelineScrubberView: View {
                         .fill(Color.white)
                         .overlay(
                             Circle()
-                                .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.75)
+                                .strokeBorder(Color.black.opacity(0.18), lineWidth: 0.75)
                         )
                         .frame(
                             width: isDragging ? thumbDiameter + 2 : (isHovering ? thumbDiameter + 1 : thumbDiameter),
@@ -72,6 +74,22 @@ struct TimelineScrubberView: View {
                         .position(x: thumbX, y: geo.size.height / 2.0)
                         .animation(.snappy(duration: 0.14), value: isDragging)
                         .animation(.snappy(duration: 0.14), value: isHovering)
+
+                    // Floating live scrub callout pill (QuickTime / Final Cut style, visible during drag)
+                    if isDragging && !scrubCalloutText.isEmpty {
+                        Text(scrubCalloutText)
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .studioGlassCapsule()
+                            .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+                            .position(x: calloutX, y: -12)
+                            .allowsHitTesting(false)
+                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -86,12 +104,23 @@ struct TimelineScrubberView: View {
                             }
                             let rawFraction = (value.location.x - horizontalInset) / usableWidth
                             let clamped = max(0.0, min(1.0, rawFraction))
-                            onScrub(clamped * 1439.0)
+                            onScrub(min(1439.99, clamped * 1440.0))
                         }
                         .onEnded { value in
-                            let rawFraction = (value.location.x - horizontalInset) / usableWidth
-                            let clamped = max(0.0, min(1.0, rawFraction))
-                            onScrub(clamped * 1439.0)
+                            let dragDistance = abs(value.location.x - value.startLocation.x)
+                            if dragDistance < 4.0,
+                               let snapped = nearestKeyframeMinute(
+                                   toX: value.location.x,
+                                   horizontalInset: horizontalInset,
+                                   usableWidth: usableWidth,
+                                   snapRadius: 8.0
+                               ) {
+                                onScrub(snapped)
+                            } else {
+                                let rawFraction = (value.location.x - horizontalInset) / usableWidth
+                                let clamped = max(0.0, min(1.0, rawFraction))
+                                onScrub(min(1439.99, clamped * 1440.0))
+                            }
                             isDragging = false
                         }
                 )
@@ -129,7 +158,7 @@ struct TimelineScrubberView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(driver == .solar ? "Solar timeline" : "24-hour timeline")
-        .accessibilityValue(TimeOfDay(minutesSinceMidnight: Int(currentMinute.rounded())).formatted)
+        .accessibilityValue(TimeOfDay(minutesSinceMidnight: min(1439, max(0, Int(currentMinute.rounded(.down))))).formatted)
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment:
@@ -140,6 +169,25 @@ struct TimelineScrubberView: View {
                 break
             }
         }
+    }
+
+    private func nearestKeyframeMinute(
+        toX x: CGFloat,
+        horizontalInset: CGFloat,
+        usableWidth: CGFloat,
+        snapRadius: CGFloat
+    ) -> Double? {
+        var bestMinute: Double?
+        var bestDist: CGFloat = snapRadius
+        for kf in keyframes {
+            let kfX = horizontalInset + usableWidth * (Double(kf.time.minutesSinceMidnight) / 1440.0)
+            let dist = abs(x - kfX)
+            if dist <= bestDist {
+                bestDist = dist
+                bestMinute = Double(kf.time.minutesSinceMidnight)
+            }
+        }
+        return bestMinute
     }
 
     private var skyGradient: LinearGradient {

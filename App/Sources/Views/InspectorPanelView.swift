@@ -37,23 +37,38 @@ struct InspectorPanelView: View {
 
     // MARK: - Tab 1: This Frame
 
+    private func mutateFrame(id: String, _ mutation: (inout KeyframeSpec) -> Bool) {
+        guard var recipe = store.recipe,
+              let idx = recipe.keyframes.firstIndex(where: { $0.id == id }) else { return }
+        if mutation(&recipe.keyframes[idx]) {
+            store.recipe = recipe
+            store.markRecipeDirty()
+        }
+    }
+
     @ViewBuilder
     private var frameInspectorForm: some View {
         if let recipe = store.recipe,
            let frame = activeFrame,
-           let frameIdx = recipe.keyframes.firstIndex(where: { $0.id == frame.id }) {
+           recipe.keyframes.contains(where: { $0.id == frame.id }) {
             let driver = recipe.schedule.effectiveDriver
+            let frameID = frame.id
 
             Form {
                 Section {
                     if driver == .solar {
                         Picker(store.t("太阳阶段", "Sun Stage"), selection: Binding(
-                            get: { store.recipe?.keyframes[frameIdx].effectiveSolarPhase ?? .noon },
+                            get: {
+                                store.recipe?.keyframes.first(where: { $0.id == frameID })?.effectiveSolarPhase ?? .noon
+                            },
                             set: { newPhase in
-                                store.recipe?.keyframes[frameIdx].solarPhase = newPhase
-                                store.recipe?.keyframes[frameIdx].time = newPhase.defaultTime
-                                store.currentMinute = Double(newPhase.defaultTime.minutesSinceMidnight)
-                                store.markRecipeDirty()
+                                mutateFrame(id: frameID) { kf in
+                                    guard kf.effectiveSolarPhase != newPhase || kf.solarPhase == nil else { return false }
+                                    kf.solarPhase = newPhase
+                                    kf.time = newPhase.defaultTime
+                                    store.currentMinute = Double(newPhase.defaultTime.minutesSinceMidnight)
+                                    return true
+                                }
                             }
                         )) {
                             ForEach(SolarPhase.allCases, id: \.self) { phase in
@@ -65,17 +80,23 @@ struct InspectorPanelView: View {
                         TimeOfDayPicker(
                             title: store.t("出现时间", "Time"),
                             time: Binding(
-                                get: { store.recipe?.keyframes[frameIdx].time ?? (try! TimeOfDay(hour: 12, minute: 0)) },
+                                get: {
+                                    store.recipe?.keyframes.first(where: { $0.id == frameID })?.time
+                                        ?? (try! TimeOfDay(hour: 12, minute: 0))
+                                },
                                 set: { newTime in
-                                    store.recipe?.keyframes[frameIdx].time = newTime
-                                    store.currentMinute = Double(newTime.minutesSinceMidnight)
-                                    store.markRecipeDirty()
+                                    mutateFrame(id: frameID) { kf in
+                                        guard kf.time != newTime else { return false }
+                                        kf.time = newTime
+                                        store.currentMinute = Double(newTime.minutesSinceMidnight)
+                                        return true
+                                    }
                                 }
                             )
                         )
                     }
 
-                    if let dims = store.frameDimensions[frame.id] {
+                    if let dims = store.frameDimensions[frameID] {
                         LabeledContent(store.t("当前分辨率", "Resolution")) {
                             Text("\(String(dims.width)) × \(String(dims.height))")
                                 .font(.system(.callout, design: .rounded))
@@ -91,10 +112,13 @@ struct InspectorPanelView: View {
                         TextField(
                             "",
                             text: Binding(
-                                get: { store.recipe?.keyframes[frameIdx].light ?? "" },
-                                set: {
-                                    store.recipe?.keyframes[frameIdx].light = $0
-                                    store.markRecipeDirty()
+                                get: { store.recipe?.keyframes.first(where: { $0.id == frameID })?.light ?? "" },
+                                set: { newVal in
+                                    mutateFrame(id: frameID) { kf in
+                                        guard kf.light != newVal else { return false }
+                                        kf.light = newVal
+                                        return true
+                                    }
                                 }
                             ),
                             prompt: Text(store.t("例如：清晨暖阳斜射进来...", "e.g. Warm golden sunrise light...")),
@@ -111,10 +135,13 @@ struct InspectorPanelView: View {
                         TextField(
                             "",
                             text: Binding(
-                                get: { store.recipe?.keyframes[frameIdx].action ?? "" },
-                                set: {
-                                    store.recipe?.keyframes[frameIdx].action = $0
-                                    store.markRecipeDirty()
+                                get: { store.recipe?.keyframes.first(where: { $0.id == frameID })?.action ?? "" },
+                                set: { newVal in
+                                    mutateFrame(id: frameID) { kf in
+                                        guard kf.action != newVal else { return false }
+                                        kf.action = newVal
+                                        return true
+                                    }
                                 }
                             ),
                             prompt: Text(store.t("描述这一刻的主体与变化...", "Describe the scene or character action...")),
@@ -128,7 +155,8 @@ struct InspectorPanelView: View {
                 }
 
                 Section {
-                    if let qa = store.qaReport?.frames.first(where: { $0.frameID == frame.id }) {
+                    if recipe.mode == .lighting,
+                       let qa = store.qaReport?.frames.first(where: { $0.frameID == frameID }) {
                         LabeledContent(store.t("对齐状态", "Alignment")) {
                             Text(store.qaStatusLabel(qa.status))
                                 .font(.caption.weight(.semibold))
@@ -143,10 +171,13 @@ struct InspectorPanelView: View {
                     }
 
                     Picker(store.t("保持一致的方式", "Consistency"), selection: Binding(
-                        get: { store.recipe?.keyframes[frameIdx].reference ?? .anchor },
-                        set: {
-                            store.recipe?.keyframes[frameIdx].reference = $0
-                            store.markRecipeDirty()
+                        get: { store.recipe?.keyframes.first(where: { $0.id == frameID })?.reference ?? .anchor },
+                        set: { newVal in
+                            mutateFrame(id: frameID) { kf in
+                                guard kf.reference != newVal else { return false }
+                                kf.reference = newVal
+                                return true
+                            }
                         }
                     )) {
                         Text(store.t("始终参照第一张底图", "Always match first image")).tag(ReferenceStrategy.anchor)
@@ -160,10 +191,14 @@ struct InspectorPanelView: View {
                         TextField(
                             "",
                             text: Binding(
-                                get: { store.recipe?.keyframes[frameIdx].promptOverride ?? "" },
-                                set: {
-                                    store.recipe?.keyframes[frameIdx].promptOverride = $0.isEmpty ? nil : $0
-                                    store.markRecipeDirty()
+                                get: { store.recipe?.keyframes.first(where: { $0.id == frameID })?.promptOverride ?? "" },
+                                set: { newVal in
+                                    let normalized: String? = newVal.isEmpty ? nil : newVal
+                                    mutateFrame(id: frameID) { kf in
+                                        guard kf.promptOverride != normalized else { return false }
+                                        kf.promptOverride = normalized
+                                        return true
+                                    }
                                 }
                             ),
                             prompt: Text(store.t("留空则自动沿用整体画风...", "Leave empty to use overall style...")),
@@ -174,15 +209,21 @@ struct InspectorPanelView: View {
                     }
 
                     HStack(spacing: 8) {
-                        Button(store.t("重画这一张", "Redraw")) {
-                            store.generateFrames(targetFrameID: frame.id)
+                        Button {
+                            store.generateFrames(targetFrameID: frameID)
+                        } label: {
+                            Label(store.t("重画这一张", "Redraw"), systemImage: "sparkles")
+                                .frame(maxWidth: .infinity)
                         }
                         .studioPrimaryButton()
                         .controlSize(.small)
                         .disabled(store.isBusy)
 
-                        Button(store.t("换成本地照片...", "Import Photo...")) {
-                            store.importFrameImage(for: frame.id)
+                        Button {
+                            store.importFrameImage(for: frameID)
+                        } label: {
+                            Label(store.t("换照片...", "Import..."), systemImage: "photo.on.rectangle")
+                                .frame(maxWidth: .infinity)
                         }
                         .studioSecondaryButton()
                         .controlSize(.small)
@@ -192,7 +233,7 @@ struct InspectorPanelView: View {
                 }
 
                 Section {
-                    let versions = store.historyByFrame[frame.id] ?? []
+                    let versions = store.historyByFrame[frameID] ?? []
                     if versions.isEmpty {
                         Text(store.t(
                             "暂无历史版本。每次重画或替换照片，旧图都会自动保存在这里，随时可以撤销回退。",
@@ -219,7 +260,7 @@ struct InspectorPanelView: View {
                                     .lineLimit(1)
                                 Spacer()
                                 Button(store.t("恢复", "Restore")) {
-                                    store.restoreHistoryVersion(version, for: frame.id)
+                                    store.restoreHistoryVersion(version, for: frameID)
                                 }
                                 .studioSecondaryButton()
                                 .controlSize(.mini)
@@ -237,9 +278,19 @@ struct InspectorPanelView: View {
 
     // MARK: - Tab 2: Wallpaper (Whole Project Settings)
 
+    private func closestKeyframe(to target: TimeOfDay, in frames: [KeyframeSpec]) -> KeyframeSpec? {
+        frames.min(by: { a, b in
+            let da = min(abs(a.time.minutesSinceMidnight - target.minutesSinceMidnight), 1440 - abs(a.time.minutesSinceMidnight - target.minutesSinceMidnight))
+            let db = min(abs(b.time.minutesSinceMidnight - target.minutesSinceMidnight), 1440 - abs(b.time.minutesSinceMidnight - target.minutesSinceMidnight))
+            return da < db
+        })
+    }
+
     @ViewBuilder
     private var projectInspectorForm: some View {
         if let recipe = store.recipe {
+            let sortedFrames = store.sortedKeyframes
+
             Form {
                 Section {
                     LabeledContent(store.t("名称", "Title")) {
@@ -247,9 +298,12 @@ struct InspectorPanelView: View {
                             "",
                             text: Binding(
                                 get: { store.recipe?.title ?? "" },
-                                set: {
-                                    store.recipe?.title = $0
-                                    store.markRecipeDirty()
+                                set: { newVal in
+                                    guard store.recipe?.title != newVal else { return }
+                                    store.recipe?.title = newVal
+                                    if !newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        store.markRecipeDirty()
+                                    }
                                 }
                             ),
                             prompt: Text(store.t("给这套壁纸起个名字", "Wallpaper title"))
@@ -260,7 +314,7 @@ struct InspectorPanelView: View {
                     Picker(store.t("变化方式", "Style"), selection: Binding(
                         get: { store.recipe?.mode ?? .lighting },
                         set: { newMode in
-                            guard var r = store.recipe else { return }
+                            guard var r = store.recipe, r.mode != newMode else { return }
                             r.mode = newMode
                             if newMode == .comic {
                                 r.schedule.targetFrameCount = r.keyframes.count
@@ -279,6 +333,7 @@ struct InspectorPanelView: View {
                     Picker(store.t("切换依据", "Trigger"), selection: Binding(
                         get: { store.recipe?.schedule.effectiveDriver ?? .time },
                         set: { newDriver in
+                            guard store.recipe?.schedule.effectiveDriver != newDriver else { return }
                             store.recipe?.schedule.driver = newDriver
                             store.markRecipeDirty()
                         }
@@ -292,8 +347,9 @@ struct InspectorPanelView: View {
                         LabeledContent(store.t("过渡细腻度", "Smoothness")) {
                             Picker("", selection: Binding(
                                 get: { store.recipe?.schedule.targetFrameCount ?? 24 },
-                                set: {
-                                    store.recipe?.schedule.targetFrameCount = $0
+                                set: { newVal in
+                                    guard store.recipe?.schedule.targetFrameCount != newVal else { return }
+                                    store.recipe?.schedule.targetFrameCount = newVal
                                     store.markRecipeDirty()
                                 }
                             )) {
@@ -319,8 +375,9 @@ struct InspectorPanelView: View {
                             title: store.t("进入夜晚", "Night Starts"),
                             time: Binding(
                                 get: { store.recipe?.schedule.nightRange.start ?? (try! TimeOfDay(hour: 20, minute: 0)) },
-                                set: {
-                                    store.recipe?.schedule.nightRange.start = $0
+                                set: { newVal in
+                                    guard store.recipe?.schedule.nightRange.start != newVal else { return }
+                                    store.recipe?.schedule.nightRange.start = newVal
                                     store.markRecipeDirty()
                                 }
                             )
@@ -329,33 +386,78 @@ struct InspectorPanelView: View {
                             title: store.t("进入白天", "Day Starts"),
                             time: Binding(
                                 get: { store.recipe?.schedule.nightRange.end ?? (try! TimeOfDay(hour: 8, minute: 0)) },
-                                set: {
-                                    store.recipe?.schedule.nightRange.end = $0
+                                set: { newVal in
+                                    guard store.recipe?.schedule.nightRange.end != newVal else { return }
+                                    store.recipe?.schedule.nightRange.end = newVal
                                     store.markRecipeDirty()
                                 }
                             )
                         )
+                        TimeOfDayPicker(
+                            title: store.t("浅色静态图", "Light Cover"),
+                            time: Binding(
+                                get: { store.recipe?.schedule.lightAppearanceFrame ?? (try! TimeOfDay(hour: 13, minute: 30)) },
+                                set: { newVal in
+                                    guard store.recipe?.schedule.lightAppearanceFrame != newVal else { return }
+                                    store.recipe?.schedule.lightAppearanceFrame = newVal
+                                    store.markRecipeDirty()
+                                }
+                            )
+                        )
+                        TimeOfDayPicker(
+                            title: store.t("深色静态图", "Dark Cover"),
+                            time: Binding(
+                                get: { store.recipe?.schedule.darkAppearanceFrame ?? (try! TimeOfDay(hour: 20, minute: 0)) },
+                                set: { newVal in
+                                    guard store.recipe?.schedule.darkAppearanceFrame != newVal else { return }
+                                    store.recipe?.schedule.darkAppearanceFrame = newVal
+                                    store.markRecipeDirty()
+                                }
+                            )
+                        )
+                    } else if !sortedFrames.isEmpty {
+                        Picker(store.t("浅色静态图", "Light Cover"), selection: Binding(
+                            get: {
+                                closestKeyframe(to: recipe.schedule.lightAppearanceFrame, in: sortedFrames)?.id
+                                    ?? sortedFrames[0].id
+                            },
+                            set: { selectedID in
+                                guard let kf = sortedFrames.first(where: { $0.id == selectedID }),
+                                      store.recipe?.schedule.lightAppearanceFrame != kf.time else { return }
+                                store.recipe?.schedule.lightAppearanceFrame = kf.time
+                                store.markRecipeDirty()
+                            }
+                        )) {
+                            ForEach(sortedFrames) { kf in
+                                Label(
+                                    "\(store.solarPhaseLabel(kf.effectiveSolarPhase)) (\(kf.time.formatted))",
+                                    systemImage: store.solarPhaseIcon(kf.effectiveSolarPhase)
+                                )
+                                .tag(kf.id)
+                            }
+                        }
+
+                        Picker(store.t("深色静态图", "Dark Cover"), selection: Binding(
+                            get: {
+                                closestKeyframe(to: recipe.schedule.darkAppearanceFrame, in: sortedFrames)?.id
+                                    ?? sortedFrames[sortedFrames.count - 1].id
+                            },
+                            set: { selectedID in
+                                guard let kf = sortedFrames.first(where: { $0.id == selectedID }),
+                                      store.recipe?.schedule.darkAppearanceFrame != kf.time else { return }
+                                store.recipe?.schedule.darkAppearanceFrame = kf.time
+                                store.markRecipeDirty()
+                            }
+                        )) {
+                            ForEach(sortedFrames) { kf in
+                                Label(
+                                    "\(store.solarPhaseLabel(kf.effectiveSolarPhase)) (\(kf.time.formatted))",
+                                    systemImage: store.solarPhaseIcon(kf.effectiveSolarPhase)
+                                )
+                                .tag(kf.id)
+                            }
+                        }
                     }
-                    TimeOfDayPicker(
-                        title: store.t("浅色静态图", "Light Cover"),
-                        time: Binding(
-                            get: { store.recipe?.schedule.lightAppearanceFrame ?? (try! TimeOfDay(hour: 13, minute: 30)) },
-                            set: {
-                                store.recipe?.schedule.lightAppearanceFrame = $0
-                                store.markRecipeDirty()
-                            }
-                        )
-                    )
-                    TimeOfDayPicker(
-                        title: store.t("深色静态图", "Dark Cover"),
-                        time: Binding(
-                            get: { store.recipe?.schedule.darkAppearanceFrame ?? (try! TimeOfDay(hour: 20, minute: 0)) },
-                            set: {
-                                store.recipe?.schedule.darkAppearanceFrame = $0
-                                store.markRecipeDirty()
-                            }
-                        )
-                    )
                 } header: {
                     Text(store.t("时间与静态封面", "Schedule & Covers"))
                 }
@@ -369,8 +471,9 @@ struct InspectorPanelView: View {
                             "",
                             text: Binding(
                                 get: { store.recipe?.styleBible.artStyle ?? "" },
-                                set: {
-                                    store.recipe?.styleBible.artStyle = $0
+                                set: { newVal in
+                                    guard store.recipe?.styleBible.artStyle != newVal else { return }
+                                    store.recipe?.styleBible.artStyle = newVal
                                     store.markRecipeDirty()
                                 }
                             ),
@@ -391,6 +494,7 @@ struct InspectorPanelView: View {
                                     .font(.caption)
                                 Spacer()
                                 Button(role: .destructive) {
+                                    guard store.recipe?.styleBible.lockedElements.indices.contains(idx) == true else { return }
                                     store.recipe?.styleBible.lockedElements.remove(at: idx)
                                     store.markRecipeDirty()
                                 } label: {
@@ -465,6 +569,8 @@ struct InspectorPanelView: View {
                                 text: Binding(
                                     get: { store.recipe?.providers?.imageProvider.model ?? GeminiImageProvider.defaultModel },
                                     set: { value in
+                                        let current = store.recipe?.providers?.imageProvider.model ?? GeminiImageProvider.defaultModel
+                                        guard current != value else { return }
                                         if store.recipe?.providers == nil { store.recipe?.providers = ProviderSettings() }
                                         store.recipe?.providers?.imageProvider.model = value
                                         store.markRecipeDirty()
@@ -477,8 +583,9 @@ struct InspectorPanelView: View {
 
                         Picker(store.t("画质档位", "Quality"), selection: Binding(
                             get: { store.recipe?.canvas.imageSize ?? .k2 },
-                            set: {
-                                store.recipe?.canvas.imageSize = $0
+                            set: { newVal in
+                                guard store.recipe?.canvas.imageSize != newVal else { return }
+                                store.recipe?.canvas.imageSize = newVal
                                 store.markRecipeDirty()
                             }
                         )) {
@@ -491,6 +598,8 @@ struct InspectorPanelView: View {
                         Picker(store.t("接口兼容", "API Style"), selection: Binding(
                             get: { store.recipe?.providers?.imageProvider.apiStyle ?? .interactions },
                             set: { style in
+                                let current = store.recipe?.providers?.imageProvider.apiStyle ?? .interactions
+                                guard current != style else { return }
                                 if store.recipe?.providers == nil { store.recipe?.providers = ProviderSettings() }
                                 store.recipe?.providers?.imageProvider.apiStyle = style
                                 store.markRecipeDirty()

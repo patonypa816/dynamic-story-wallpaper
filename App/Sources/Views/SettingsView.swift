@@ -25,7 +25,25 @@ struct SettingsView: View {
                 }
                 .tag(SettingsTab.keys)
         }
-        .frame(width: 560, height: store.selectedSettingsTab == .keys ? 500 : 380)
+        .frame(width: 560, height: store.selectedSettingsTab == .keys ? 510 : 380)
+        .animation(.snappy(duration: 0.2), value: store.selectedSettingsTab)
+        .overlay(alignment: .bottom) {
+            if let msg = store.settingsStatusMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: store.settingsStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(store.settingsStatusIsError ? .red : .green)
+                    Text(msg)
+                        .font(.callout)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .studioGlassCapsule(tint: store.settingsStatusIsError ? .red.opacity(0.16) : nil)
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .padding(.bottom, 14)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         .onAppear {
             store.refreshCredentialStatuses()
         }

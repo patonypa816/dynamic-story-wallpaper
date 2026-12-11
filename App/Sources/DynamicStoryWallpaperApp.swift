@@ -30,7 +30,7 @@ struct DynamicStoryWallpaperApp: App {
                 .keyboardShortcut("o", modifiers: [.command])
 
                 Button(store.t("从磁盘重新加载", "Reload from Disk")) {
-                    store.reloadFromDisk()
+                    store.reloadFromDisk(forceRecipeReload: true)
                     store.showToast(store.t("已同步文件夹最新内容", "Synced latest folder contents"))
                 }
                 .keyboardShortcut("r", modifiers: [.command])
