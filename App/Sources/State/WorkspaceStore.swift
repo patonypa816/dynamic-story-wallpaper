@@ -20,7 +20,8 @@ enum InspectorTab: String, CaseIterable, Identifiable, Hashable {
 
 enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
     case general
-    case keys
+    case storyteller
+    case image
 
     var id: String { rawValue }
 }
@@ -40,9 +41,66 @@ final class WorkspaceStore {
     private static let recentProjectsKey = "dsw.recentProjects.v1"
     private static let safeAreaDefaultKey = "dsw.showSafeAreaOverlay"
     private static let playbackDurationKey = "dsw.playbackDurationSeconds"
+    private static let storytellerPresetKey = "dsw.storyteller.preset"
+    private static let storytellerBaseURLKey = "dsw.storyteller.baseURL"
+    private static let storytellerModelKey = "dsw.storyteller.model"
+    private static let imagePresetKey = "dsw.image.preset"
+    private static let imageBaseURLKey = "dsw.image.baseURL"
+    private static let imageModelKey = "dsw.image.model"
+    private static let imageGeminiStyleKey = "dsw.image.geminiStyle"
 
     var appLanguage: AppLanguage = AppLanguage.loadSaved() {
         didSet { appLanguage.save() }
+    }
+
+    // Global Storyteller (Director LLM) & Image Provider Preferences
+    var storytellerPreset: StorytellerPreset = {
+        let raw = UserDefaults.standard.string(forKey: WorkspaceStore.storytellerPresetKey) ?? ""
+        return StorytellerPreset(rawValue: raw) ?? .gemini
+    }() {
+        didSet { UserDefaults.standard.set(storytellerPreset.rawValue, forKey: Self.storytellerPresetKey) }
+    }
+
+    var storytellerBaseURL: String = {
+        UserDefaults.standard.string(forKey: WorkspaceStore.storytellerBaseURLKey)
+            ?? StorytellerPreset.gemini.defaultBaseURL
+    }() {
+        didSet { UserDefaults.standard.set(storytellerBaseURL, forKey: Self.storytellerBaseURLKey) }
+    }
+
+    var storytellerModel: String = {
+        UserDefaults.standard.string(forKey: WorkspaceStore.storytellerModelKey)
+            ?? StorytellerPreset.gemini.defaultModel
+    }() {
+        didSet { UserDefaults.standard.set(storytellerModel, forKey: Self.storytellerModelKey) }
+    }
+
+    var imagePreset: ImageProviderPreset = {
+        let raw = UserDefaults.standard.string(forKey: WorkspaceStore.imagePresetKey) ?? ""
+        return ImageProviderPreset(rawValue: raw) ?? .gemini
+    }() {
+        didSet { UserDefaults.standard.set(imagePreset.rawValue, forKey: Self.imagePresetKey) }
+    }
+
+    var imageBaseURL: String = {
+        UserDefaults.standard.string(forKey: WorkspaceStore.imageBaseURLKey)
+            ?? ImageProviderPreset.gemini.defaultBaseURL
+    }() {
+        didSet { UserDefaults.standard.set(imageBaseURL, forKey: Self.imageBaseURLKey) }
+    }
+
+    var imageModel: String = {
+        UserDefaults.standard.string(forKey: WorkspaceStore.imageModelKey)
+            ?? ImageProviderPreset.gemini.defaultModel
+    }() {
+        didSet { UserDefaults.standard.set(imageModel, forKey: Self.imageModelKey) }
+    }
+
+    var imageGeminiAPIStyle: GeminiAPIStyle = {
+        let raw = UserDefaults.standard.string(forKey: WorkspaceStore.imageGeminiStyleKey) ?? ""
+        return GeminiAPIStyle(rawValue: raw) ?? .interactions
+    }() {
+        didSet { UserDefaults.standard.set(imageGeminiAPIStyle.rawValue, forKey: Self.imageGeminiStyleKey) }
     }
 
     var workspace: ProjectWorkspace?
@@ -86,11 +144,17 @@ final class WorkspaceStore {
     var lastPackResult: PackResult?
     var credentialStatuses: [CredentialStatus] = []
     var credentialVerifications: [CredentialAccount: CredentialVerificationResult] = [:]
+    var availableModelsByAccount: [CredentialAccount: [ProviderModelOption]] = [:]
     var verifyingAccounts: Set<CredentialAccount> = []
 
-    // UI feedback & busy state
+    // UI feedback, busy state, and non-blocking generation progress
     var isBusy: Bool = false
     var busyMessage: String = ""
+    var activeGenerationFrameID: String?
+    var queuedGenerationFrameIDs: Set<String> = []
+    var generationCompletedCount: Int = 0
+    var generationTotalCount: Int = 0
+    var isGeneratingFrames: Bool = false
     var statusBanner: String?
     var errorMessage: String?
     var settingsStatusMessage: String?
@@ -98,6 +162,7 @@ final class WorkspaceStore {
 
     private var isSyncingSelectionFromTimeline = false
     private var playbackTask: Task<Void, Never>?
+    private var generationTask: Task<Void, Never>?
     private var bannerDismissTask: Task<Void, Never>?
     private var settingsBannerDismissTask: Task<Void, Never>?
     private var autoSaveTask: Task<Void, Never>?
@@ -105,6 +170,7 @@ final class WorkspaceStore {
 
     init() {
         loadRecentProjects()
+        loadCachedAvailableModels()
         refreshCredentialStatuses()
         autoOpenCommandLineProjectIfProvided()
     }
@@ -195,9 +261,62 @@ final class WorkspaceStore {
     func credentialDisplayName(_ account: CredentialAccount) -> String {
         switch account {
         case .gemini: return t("Gemini 生图密钥", "Gemini Image API Key")
-        case .storyteller: return t("AI 编剧密钥（可选）", "Storyteller LLM Key (Optional)")
-        case .openai: return t("OpenAI 密钥（预留）", "OpenAI Key (Optional)")
+        case .storyteller: return t("编剧大模型密钥", "Storyteller LLM Key")
+        case .openai: return t("OpenAI 图像密钥", "OpenAI Images API Key")
+        case .customImage: return t("自定义生图接口密钥", "Custom Image API Key")
         }
+    }
+
+    func applyStorytellerPreset(_ preset: StorytellerPreset) {
+        storytellerPreset = preset
+        if preset != .other {
+            storytellerBaseURL = preset.defaultBaseURL
+            storytellerModel = preset.defaultModel
+        }
+        credentialVerifications.removeValue(forKey: .storyteller)
+        availableModelsByAccount.removeValue(forKey: .storyteller)
+        persistCachedAvailableModels()
+        if credentialStatuses.first(where: { $0.account == .storyteller })?.configured == true {
+            verifyCredential(for: .storyteller, announceToast: false)
+        }
+    }
+
+    func applyImagePreset(_ preset: ImageProviderPreset) {
+        imagePreset = preset
+        if preset != .other {
+            imageBaseURL = preset.defaultBaseURL
+            imageModel = preset.defaultModel
+        }
+        let account = preset.credentialAccount
+        credentialVerifications.removeValue(forKey: account)
+        if credentialStatuses.first(where: { $0.account == account })?.configured == true {
+            verifyCredential(for: account, announceToast: false)
+        }
+    }
+
+    /// Returns available Storyteller models (live-fetched from the API when verified, or curated fallback presets).
+    func storytellerModelChoices() -> (models: [ProviderModelOption], isLive: Bool) {
+        if let live = availableModelsByAccount[.storyteller], !live.isEmpty {
+            return (live, true)
+        }
+        // If Storyteller uses Gemini and user hasn't added a separate storyteller key, reuse Gemini's live chat models.
+        if storytellerPreset == .gemini,
+           let geminiLive = availableModelsByAccount[.gemini], !geminiLive.isEmpty {
+            let chatModels = geminiLive.filter { !$0.isImageCapable }
+            if !chatModels.isEmpty {
+                return (chatModels, true)
+            }
+        }
+        return (storytellerPreset.fallbackModelOptions, false)
+    }
+
+    /// Returns available Image Generation models (live-fetched from the API when verified, or curated fallback presets).
+    func imageModelChoices() -> (models: [ProviderModelOption], isLive: Bool) {
+        let account = imagePreset.credentialAccount
+        if let live = availableModelsByAccount[account], !live.isEmpty {
+            return (live, true)
+        }
+        return (imagePreset.fallbackModelOptions, false)
     }
 
     func showToast(_ message: String) {
@@ -234,11 +353,6 @@ final class WorkspaceStore {
         }
         if args.contains("--open-settings") {
             pendingAutoOpenSettings = true
-        }
-        if let idx = args.firstIndex(of: "--settings-tab"), idx + 1 < args.count {
-            if let tab = SettingsTab(rawValue: args[idx + 1]) {
-                selectedSettingsTab = tab
-            }
         }
     }
 
@@ -640,6 +754,25 @@ final class WorkspaceStore {
         }
     }
 
+    func deleteHistoryVersion(_ version: HistoryVersion, for frameID: String) {
+        do {
+            try FileManager.default.removeItem(at: version.url)
+            historyThumbnails.removeValue(forKey: version.url)
+            reloadFromDisk()
+            showToast(t("已删除该历史版本", "Deleted historical version"))
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func removeRecentProject(_ project: RecentProject) {
+        recentProjects.removeAll { $0.path == project.path }
+        recentProjectThumbnails.removeValue(forKey: project.path)
+        if let data = try? JSONEncoder().encode(recentProjects) {
+            UserDefaults.standard.set(data, forKey: Self.recentProjectsKey)
+        }
+    }
+
     // MARK: - Timeline Playback
 
     var activeKeyframeAtCurrentTime: KeyframeSpec? {
@@ -685,14 +818,20 @@ final class WorkspaceStore {
         guard let ws = workspace, let current = recipe else { return }
         saveCurrentRecipe(silent: true)
         isBusy = true
-        busyMessage = t("AI 正在构思全天分镜...", "Drafting your 24-hour storyboard...")
+        busyMessage = t("编剧正在构思全天分镜...", "Drafting your 24-hour storyboard...")
         errorMessage = nil
+
+        let chosenBaseURL = storytellerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (current.providers?.storyteller?.baseURL ?? StorytellerPreset.gemini.defaultBaseURL)
+            : storytellerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenModel = storytellerModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (current.providers?.storyteller?.model ?? StorytellerPreset.gemini.defaultModel)
+            : storytellerModel.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Task {
             do {
                 let apiKey = try CredentialResolver(store: keychainStore).resolve(for: .storyteller)
-                let cfg = current.providers?.storyteller ?? StorytellerConfig()
-                let provider = OpenAICompatibleStoryteller(apiKey: apiKey, baseURL: cfg.baseURL, model: cfg.model)
+                let provider = OpenAICompatibleStoryteller(apiKey: apiKey, baseURL: chosenBaseURL, model: chosenModel)
                 var draft = try await provider.generateRecipeDraft(StoryboardRequest(
                     idea: idea,
                     mode: current.mode,
@@ -719,45 +858,149 @@ final class WorkspaceStore {
         }
     }
 
-    func generateFrames(targetFrameID: String? = nil, anchorOnly: Bool = false) {
-        guard let ws = workspace, let current = recipe else { return }
+    func cancelGeneration() {
+        generationTask?.cancel()
+        generationTask = nil
+        isGeneratingFrames = false
+        activeGenerationFrameID = nil
+        queuedGenerationFrameIDs.removeAll()
+        showToast(t("已停止绘制，已完成画面均已保留", "Generation stopped — completed frames kept"))
+    }
+
+    func generateFrames(
+        targetFrameID: String? = nil,
+        anchorOnly: Bool = false,
+        skipExisting: Bool = false
+    ) {
+        guard let ws = workspace, let current = recipe, !isGeneratingFrames else { return }
         saveCurrentRecipe(silent: true)
-        isBusy = true
-        busyMessage = anchorOnly
-            ? t("正在试画第一张底图...", "Generating your first anchor image...")
-            : (targetFrameID != nil ? t("正在重画这一张...", "Redrawing this frame...") : t("正在生成全套画面...", "Generating wallpaper frames..."))
         errorMessage = nil
 
-        Task {
+        // Determine exact frames queued up-front so sidebar/canvas can show local shimmer immediately.
+        let plannedFrames: [KeyframeSpec]
+        if let targetFrameID {
+            plannedFrames = current.keyframes.filter { $0.id == targetFrameID }
+        } else if anchorOnly {
+            plannedFrames = current.keyframes.first.map { [$0] } ?? []
+        } else if skipExisting {
+            plannedFrames = current.keyframes.filter { ws.resolveFrameURL(for: $0.id) == nil }
+        } else {
+            plannedFrames = current.keyframes
+        }
+
+        guard !plannedFrames.isEmpty else {
+            showToast(t("所有画面均已存在，无需重复绘制", "All frames already exist"))
+            return
+        }
+
+        isGeneratingFrames = true
+        generationCompletedCount = 0
+        generationTotalCount = plannedFrames.count
+        activeGenerationFrameID = plannedFrames.first?.id
+        queuedGenerationFrameIDs = Set(plannedFrames.map(\.id))
+
+        let selectedPreset = imagePreset
+        let chosenModel = imageModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (current.providers?.imageProvider.model ?? selectedPreset.defaultModel)
+            : imageModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenBaseURL = imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (current.providers?.imageProvider.baseURL ?? selectedPreset.defaultBaseURL)
+            : imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenGeminiStyle = imageGeminiAPIStyle
+
+        generationTask = Task {
             do {
-                let apiKey = try CredentialResolver(store: keychainStore).resolve(for: .gemini)
-                let imgCfg = current.providers?.imageProvider ?? ImageProviderConfig()
-                let provider = GeminiImageProvider(
-                    apiKey: apiKey,
-                    model: imgCfg.model,
-                    apiStyle: imgCfg.apiStyle,
-                    baseURL: imgCfg.baseURL ?? GeminiImageProvider.defaultBaseURL
-                )
+                let resolver = CredentialResolver(store: keychainStore)
+                let provider: any ImageEditProvider
+                switch selectedPreset {
+                case .gemini:
+                    let apiKey = try resolver.resolve(for: .gemini)
+                    provider = GeminiImageProvider(
+                        apiKey: apiKey,
+                        model: chosenModel,
+                        apiStyle: chosenGeminiStyle,
+                        baseURL: chosenBaseURL.isEmpty ? GeminiImageProvider.defaultBaseURL : chosenBaseURL
+                    )
+                case .openai:
+                    let apiKey = try resolver.resolve(for: .openai)
+                    provider = OpenAIImageProvider(
+                        identifier: "openai",
+                        apiKey: apiKey,
+                        model: chosenModel.isEmpty ? OpenAIImageProvider.defaultModel : chosenModel,
+                        baseURL: chosenBaseURL.isEmpty ? OpenAIImageProvider.defaultBaseURL : chosenBaseURL
+                    )
+                case .other:
+                    let apiKey = try resolver.resolve(for: .customImage)
+                    guard !chosenBaseURL.isEmpty else {
+                        throw ProviderError.invalidEndpoint("请在「设置 → 生图模型」中填写自定义 API 地址")
+                    }
+                    provider = OpenAIImageProvider(
+                        identifier: "custom",
+                        apiKey: apiKey,
+                        model: chosenModel,
+                        baseURL: chosenBaseURL
+                    )
+                }
+
                 let records = try await GenerationOrchestrator.generate(
                     workspace: ws,
                     provider: provider,
                     targetFrameID: targetFrameID,
-                    anchorOnly: anchorOnly
-                ) { cur, total, _ in
-                    Task { @MainActor in
-                        self.busyMessage = self.t(
-                            "正在绘制第 \(cur) / \(total) 张画面...",
-                            "Drawing frame \(cur) of \(total)..."
-                        )
+                    anchorOnly: anchorOnly,
+                    skipExisting: skipExisting,
+                    onProgress: { _, _, frameID in
+                        Task { @MainActor in
+                            self.activeGenerationFrameID = frameID
+                        }
+                    },
+                    onFrameCompleted: { record in
+                        Task { @MainActor in
+                            self.generationCompletedCount += 1
+                            self.queuedGenerationFrameIDs.remove(record.frameID)
+                            self.refreshSingleFrameAsset(frameID: record.frameID, workspace: ws)
+                        }
                     }
-                }
+                )
                 self.reloadFromDisk()
-                self.showToast(self.t("已完成 \(records.count) 张画面生成", "Generated \(records.count) frame(s)"))
+                if !Task.isCancelled {
+                    self.showToast(self.t("已完成 \(records.count) 张画面绘制", "Finished drawing \(records.count) frame(s)"))
+                }
+            } catch is CancellationError {
+                // Already handled smoothly in cancelGeneration()
             } catch {
-                self.errorMessage = error.localizedDescription
+                if !Task.isCancelled {
+                    self.errorMessage = error.localizedDescription
+                }
             }
-            self.isBusy = false
-            self.busyMessage = ""
+            self.isGeneratingFrames = false
+            self.activeGenerationFrameID = nil
+            self.queuedGenerationFrameIDs.removeAll()
+            self.generationTask = nil
+        }
+    }
+
+    private func refreshSingleFrameAsset(frameID: String, workspace ws: ProjectWorkspace) {
+        if let url = ws.resolveFrameURL(for: frameID) {
+            if let stageImg = Self.makeFastThumbnail(at: url, maxPixelSize: 2560) ?? NSImage(contentsOf: url) {
+                frameImages[frameID] = stageImg
+            }
+            if let thumb = Self.makeFastThumbnail(at: url, maxPixelSize: 280) {
+                frameThumbnails[frameID] = thumb
+            }
+            if let dims = Self.readPixelDimensions(at: url) {
+                frameDimensions[frameID] = dims
+            }
+        }
+        if let versions = try? ws.listHistory(for: frameID) {
+            historyByFrame[frameID] = versions
+            for v in versions where historyThumbnails[v.url] == nil {
+                if let thumb = Self.makeFastThumbnail(at: v.url, maxPixelSize: 160) {
+                    historyThumbnails[v.url] = thumb
+                }
+            }
+        }
+        if let recipe {
+            validationReport = RecipeValidator.validate(recipe, workspace: ws)
         }
     }
 
@@ -913,11 +1156,17 @@ final class WorkspaceStore {
         let baseURLOverride: String?
         switch account {
         case .gemini:
-            baseURLOverride = recipe?.providers?.imageProvider.baseURL
+            let custom = imagePreset == .gemini ? imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            baseURLOverride = custom.isEmpty ? recipe?.providers?.imageProvider.baseURL : custom
         case .storyteller:
-            baseURLOverride = recipe?.providers?.storyteller?.baseURL
+            let custom = storytellerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            baseURLOverride = custom.isEmpty ? recipe?.providers?.storyteller?.baseURL : custom
         case .openai:
-            baseURLOverride = nil
+            let custom = imagePreset == .openai ? imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            baseURLOverride = custom.isEmpty ? nil : custom
+        case .customImage:
+            let custom = imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            baseURLOverride = custom.isEmpty ? nil : custom
         }
 
         verifyingAccounts.insert(account)
@@ -930,11 +1179,37 @@ final class WorkspaceStore {
             self.verifyingAccounts.remove(account)
             self.credentialVerifications[account] = result
 
+            if result.state == .valid, !result.availableModels.isEmpty {
+                self.availableModelsByAccount[account] = result.availableModels
+                self.persistCachedAvailableModels()
+
+                // Auto-select the top live model if the current field is blank or an unconfigured default
+                if account == .storyteller,
+                   self.storytellerModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let first = result.availableModels.first {
+                    self.storytellerModel = first.id
+                }
+                if account == self.imagePreset.credentialAccount,
+                   self.imageModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let first = result.availableModels.first {
+                    self.imageModel = first.id
+                }
+            }
+
             if announceToast {
                 switch result.state {
                 case .valid:
                     let msText = result.latencyMs.map { " (\($0) ms)" } ?? ""
-                    let msg = self.t("密钥验证通过，已生效\(msText)", "API key verified and active\(msText)")
+                    let count = result.availableModels.count
+                    let msg: String
+                    if count > 0 {
+                        msg = self.t(
+                            "密钥验证通过，已拉取 \(count) 个可用模型\(msText)",
+                            "Key verified & loaded \(count) available model(s)\(msText)"
+                        )
+                    } else {
+                        msg = self.t("密钥验证通过，已生效\(msText)", "API key verified and active\(msText)")
+                    }
                     self.showToast(msg)
                     self.showSettingsFeedback(msg, isError: false)
                 case .invalid:
@@ -963,6 +1238,8 @@ final class WorkspaceStore {
         do {
             try keychainStore.deleteSecret(for: account)
             credentialVerifications.removeValue(forKey: account)
+            availableModelsByAccount.removeValue(forKey: account)
+            persistCachedAvailableModels()
             verifyingAccounts.remove(account)
             refreshCredentialStatuses()
             let msg = t("已从本机钥匙串清除密钥", "Removed key from macOS Keychain")
@@ -971,6 +1248,32 @@ final class WorkspaceStore {
         } catch {
             errorMessage = error.localizedDescription
             showSettingsFeedback(error.localizedDescription, isError: true)
+        }
+    }
+
+    private static let cachedModelsDefaultsKey = "dsw.cachedAvailableModels.v1"
+
+    private func loadCachedAvailableModels() {
+        guard let data = UserDefaults.standard.data(forKey: Self.cachedModelsDefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: [ProviderModelOption]].self, from: data) else {
+            return
+        }
+        var mapped: [CredentialAccount: [ProviderModelOption]] = [:]
+        for (raw, list) in decoded {
+            if let acc = CredentialAccount(rawValue: raw) {
+                mapped[acc] = list
+            }
+        }
+        availableModelsByAccount = mapped
+    }
+
+    private func persistCachedAvailableModels() {
+        var raw: [String: [ProviderModelOption]] = [:]
+        for (acc, list) in availableModelsByAccount {
+            raw[acc.rawValue] = list
+        }
+        if let data = try? JSONEncoder().encode(raw) {
+            UserDefaults.standard.set(data, forKey: Self.cachedModelsDefaultsKey)
         }
     }
 

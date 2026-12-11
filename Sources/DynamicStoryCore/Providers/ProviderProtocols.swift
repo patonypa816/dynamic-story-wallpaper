@@ -258,8 +258,10 @@ public enum GenerationOrchestrator {
         provider: any ImageEditProvider,
         targetFrameID: String? = nil,
         anchorOnly: Bool = false,
+        skipExisting: Bool = false,
         imageSizeOverride: ImageSizePreset? = nil,
-        onProgress: (@Sendable (Int, Int, String) -> Void)? = nil
+        onProgress: (@Sendable (Int, Int, String) -> Void)? = nil,
+        onFrameCompleted: (@Sendable (GeneratedFrameRecord) -> Void)? = nil
     ) async throws -> [GeneratedFrameRecord] {
         let recipe = try workspace.loadRecipe()
         let validation = RecipeValidator.validate(recipe, workspace: workspace)
@@ -278,6 +280,8 @@ public enum GenerationOrchestrator {
                 throw WorkspaceError.frameNotFound("empty")
             }
             targetFrames = [first]
+        } else if skipExisting {
+            targetFrames = recipe.keyframes.filter { workspace.resolveFrameURL(for: $0.id) == nil }
         } else {
             targetFrames = recipe.keyframes
         }
@@ -293,6 +297,7 @@ public enum GenerationOrchestrator {
         let firstID = recipe.keyframes.first?.id
 
         for (stepIdx, kf) in targetFrames.enumerated() {
+            try Task.checkCancellation()
             onProgress?(stepIdx + 1, targetFrames.count, kf.id)
 
             let isAnchorFrame = (kf.id == firstID)
@@ -341,17 +346,20 @@ public enum GenerationOrchestrator {
                 operationMode = prevInput == nil ? "edit_from_anchor" : "edit_from_anchor_and_prev"
             }
 
+            try Task.checkCancellation()
             let saved = try workspace.saveFrameImage(
                 generated.data,
                 for: kf.id,
                 fileExtension: generated.preferredFileExtension
             )
-            records.append(GeneratedFrameRecord(
+            let record = GeneratedFrameRecord(
                 frameID: kf.id,
                 outputPath: saved.frameURL.path,
                 archivedPreviousPath: saved.archivedPreviousURL?.path,
                 mode: operationMode
-            ))
+            )
+            records.append(record)
+            onFrameCompleted?(record)
         }
 
         return records

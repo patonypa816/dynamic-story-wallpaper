@@ -264,7 +264,7 @@ enum CommandRouter {
             guard let accRaw = parsed.positionals.first, let account = CredentialAccount(rawValue: accRaw) else {
                 throw CLIFailure(
                     code: "INVALID_ACCOUNT",
-                    message: "Specify a valid account: gemini | storyteller | openai.",
+                    message: "Specify a valid account: gemini | storyteller | openai | custom_image.",
                     hint: "Example: dsw auth set gemini"
                 )
             }
@@ -297,7 +297,7 @@ enum CommandRouter {
                 guard let single = CredentialAccount(rawValue: accRaw) else {
                     throw CLIFailure(
                         code: "INVALID_ACCOUNT",
-                        message: "Specify a valid account: gemini | storyteller | openai.",
+                        message: "Specify a valid account: gemini | storyteller | openai | custom_image.",
                         hint: "Example: dsw auth verify gemini --json"
                     )
                 }
@@ -345,7 +345,7 @@ enum CommandRouter {
             guard let accRaw = parsed.positionals.first, let account = CredentialAccount(rawValue: accRaw) else {
                 throw CLIFailure(
                     code: "INVALID_ACCOUNT",
-                    message: "Specify a valid account: gemini | storyteller | openai.",
+                    message: "Specify a valid account: gemini | storyteller | openai | custom_image.",
                     hint: "Example: dsw auth delete gemini"
                 )
             }
@@ -492,6 +492,7 @@ enum CommandRouter {
             provider: provider,
             targetFrameID: parsed.option("--frame"),
             anchorOnly: parsed.hasFlag("--anchor-only"),
+            skipExisting: parsed.hasFlag("--skip-existing"),
             imageSizeOverride: sizeOverride
         ) { current, total, frameID in
             if !asJSON {

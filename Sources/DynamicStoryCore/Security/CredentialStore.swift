@@ -5,6 +5,7 @@ public enum CredentialAccount: String, Sendable, Hashable, Codable, CaseIterable
     case gemini
     case storyteller
     case openai
+    case customImage = "custom_image"
 
     public var environmentVariables: [String] {
         switch self {
@@ -14,6 +15,8 @@ public enum CredentialAccount: String, Sendable, Hashable, Codable, CaseIterable
             return ["DSW_STORYTELLER_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
         case .openai:
             return ["OPENAI_API_KEY"]
+        case .customImage:
+            return ["DSW_CUSTOM_IMAGE_API_KEY"]
         }
     }
 
@@ -22,6 +25,7 @@ public enum CredentialAccount: String, Sendable, Hashable, Codable, CaseIterable
         case .gemini: return "Gemini Image API"
         case .storyteller: return "Storyteller LLM (OpenAI-Compatible)"
         case .openai: return "OpenAI Images API"
+        case .customImage: return "Custom Image API (OpenAI-Compatible)"
         }
     }
 }

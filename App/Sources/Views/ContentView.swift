@@ -61,19 +61,22 @@ struct ContentView: View {
                 }
                 .overlay {
                     if store.isBusy && !store.showExportSheet {
-                        ZStack {
-                            Color.black.opacity(0.24)
-                                .ignoresSafeArea()
-                            VStack(spacing: 12) {
+                        // Compact non-blocking pill for short utility tasks (e.g. storyboard LLM / QA)
+                        VStack {
+                            Spacer()
+                            HStack(spacing: 10) {
                                 ProgressView()
-                                    .controlSize(.large)
+                                    .controlSize(.small)
                                 Text(store.busyMessage.isEmpty ? store.t("处理中...", "Working...") : store.busyMessage)
-                                    .font(.headline)
+                                    .font(.callout.weight(.medium))
                             }
-                            .padding(.horizontal, 28)
-                            .padding(.vertical, 22)
-                            .studioGlassSurface(cornerRadius: 20)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .studioGlassCapsule()
+                            .shadow(color: .black.opacity(0.20), radius: 12, y: 4)
+                            .padding(.bottom, 86)
                         }
+                        .allowsHitTesting(false)
                     }
                 }
         }
@@ -183,6 +186,41 @@ struct ContentView: View {
                     )) { providers in
                         handleImageDrop(providers: providers, for: kf.id)
                     }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: frames.count > 2) {
+                        if frames.count > 2 {
+                            Button(role: .destructive) {
+                                store.deleteKeyframe(id: kf.id)
+                            } label: {
+                                Label(store.t("删除", "Delete"), systemImage: "trash")
+                            }
+                        }
+                        Button {
+                            store.generateFrames(targetFrameID: kf.id)
+                        } label: {
+                            Label(store.t("重画", "Redraw"), systemImage: "sparkles")
+                        }
+                        .tint(.blue)
+                        .disabled(store.isGeneratingFrames)
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        Button {
+                            store.recipe?.schedule.lightAppearanceFrame = kf.time
+                            store.markRecipeDirty()
+                            store.showToast(store.t("已设为浅色桌面封面", "Set as Light Cover"))
+                        } label: {
+                            Label(store.t("浅色封面", "Light Cover"), systemImage: "sun.max.fill")
+                        }
+                        .tint(.orange)
+
+                        Button {
+                            store.recipe?.schedule.darkAppearanceFrame = kf.time
+                            store.markRecipeDirty()
+                            store.showToast(store.t("已设为深色桌面封面", "Set as Dark Cover"))
+                        } label: {
+                            Label(store.t("深色封面", "Dark Cover"), systemImage: "moon.fill")
+                        }
+                        .tint(.indigo)
+                    }
                     .contextMenu {
                         Button(store.t("设为浅色桌面封面", "Set as Light Cover")) {
                             store.recipe?.schedule.lightAppearanceFrame = kf.time
@@ -243,10 +281,41 @@ struct ContentView: View {
                         }
                     }
 
-                    if store.missingFrameCount > 0 {
+                    if store.isGeneratingFrames {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "sparkles")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tint)
+                                    .symbolEffect(.pulse, isActive: true)
+                                Text(store.t(
+                                    "正在绘制 \(min(store.generationCompletedCount + 1, max(1, store.generationTotalCount))) / \(store.generationTotalCount)",
+                                    "Drawing \(min(store.generationCompletedCount + 1, max(1, store.generationTotalCount))) of \(store.generationTotalCount)"
+                                ))
+                                .font(.caption.weight(.medium))
+                                .monospacedDigit()
+                                Spacer()
+                                Button {
+                                    store.cancelGeneration()
+                                } label: {
+                                    Text(store.t("停止", "Stop"))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.red)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            ProgressView(
+                                value: Double(store.generationCompletedCount),
+                                total: Double(max(1, store.generationTotalCount))
+                            )
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                    } else if store.missingFrameCount > 0 {
                         let hasAnchor = store.frameImages[frames.first?.id ?? ""] != nil || store.recipe?.references?.anchorImage != nil
                         Button {
-                            store.generateFrames(anchorOnly: !hasAnchor)
+                            store.generateFrames(anchorOnly: !hasAnchor, skipExisting: hasAnchor)
                         } label: {
                             Label(
                                 hasAnchor
@@ -290,10 +359,15 @@ struct ContentView: View {
             ? store.qaReport?.frames.first(where: { $0.frameID == kf.id })?.status
             : nil
         let hasImg = store.frameImages[kf.id] != nil
+        let isDrawingThis = store.activeGenerationFrameID == kf.id
+        let isQueuedThis = store.queuedGenerationFrameIDs.contains(kf.id) && !isDrawingThis
 
         return HStack(spacing: 10) {
             ZStack(alignment: .topTrailing) {
-                if let thumb = store.frameThumbnails[kf.id] ?? store.frameImages[kf.id] {
+                if isDrawingThis {
+                    GenerationShimmerView(compact: true)
+                        .frame(width: 72, height: 41)
+                } else if let thumb = store.frameThumbnails[kf.id] ?? store.frameImages[kf.id] {
                     Image(nsImage: thumb)
                         .resizable()
                         .aspectRatio(16.0 / 9.0, contentMode: .fill)
@@ -304,17 +378,19 @@ struct ContentView: View {
                         .fill(.quaternary.opacity(0.55))
                         .frame(width: 72, height: 41)
                         .overlay {
-                            Image(systemName: "photo")
+                            Image(systemName: isQueuedThis ? "clock" : "photo")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(isQueuedThis ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                         }
                 }
 
-                Circle()
-                    .fill(statusColor(qaStatus, hasImage: hasImg))
-                    .frame(width: 8, height: 8)
-                    .overlay(Circle().stroke(.black.opacity(0.45), lineWidth: 0.8))
-                    .padding(4)
+                if !isDrawingThis {
+                    Circle()
+                        .fill(statusColor(qaStatus, hasImage: hasImg))
+                        .frame(width: 8, height: 8)
+                        .overlay(Circle().stroke(.black.opacity(0.45), lineWidth: 0.8))
+                        .padding(4)
+                }
             }
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay(
@@ -459,6 +535,47 @@ struct ContentView: View {
             .onDrop(of: [.fileURL], isTargeted: $isCanvasDropTargeted) { providers in
                 guard let targetID = activeFrame?.id else { return false }
                 return handleImageDrop(providers: providers, for: targetID)
+            }
+
+            // Non-blocking floating Liquid Glass background generation pill (never covers the artwork)
+            if store.isGeneratingFrames {
+                let drawingFrame = store.sortedKeyframes.first(where: { $0.id == store.activeGenerationFrameID })
+                let drawingLabel = drawingFrame.map { momentShortLabel($0, driver: driver) } ?? ""
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tint)
+                        .symbolEffect(.pulse, isActive: true)
+
+                    Text(store.t(
+                        "正在后台绘制第 \(min(store.generationCompletedCount + 1, max(1, store.generationTotalCount))) / \(store.generationTotalCount) 幕\(drawingLabel.isEmpty ? "" : "（\(drawingLabel)）")",
+                        "Drawing \(min(store.generationCompletedCount + 1, max(1, store.generationTotalCount))) of \(store.generationTotalCount)\(drawingLabel.isEmpty ? "" : " (\(drawingLabel))")"
+                    ))
+                    .font(.caption.weight(.medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
+
+                    ProgressView(
+                        value: Double(store.generationCompletedCount),
+                        total: Double(max(1, store.generationTotalCount))
+                    )
+                    .frame(width: 96)
+                    .controlSize(.small)
+
+                    Spacer(minLength: 0)
+
+                    Button(role: .cancel) {
+                        store.cancelGeneration()
+                    } label: {
+                        Text(store.t("停止", "Stop"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .studioGlassCapsule()
             }
 
             // Floating Liquid Glass Bottom Timeline Deck
@@ -630,8 +747,20 @@ struct ContentView: View {
 
         let fromImg = fromID.flatMap { store.frameImages[$0] }
         let toImg = toID.flatMap { store.frameImages[$0] }
+        let isViewingActivelyDrawingFrame = (activeFrame?.id != nil && activeFrame?.id == store.activeGenerationFrameID)
 
-        if let baseImg = fromImg ?? activeFrame.flatMap({ store.frameImages[$0.id] }) {
+        if isViewingActivelyDrawingFrame {
+            GenerationShimmerView(
+                compact: false,
+                title: store.t("正在绘制这一幕...", "Drawing This Moment..."),
+                subtitle: activeFrame.map { "\($0.time.formatted) · \($0.light)" },
+                cancelLabel: store.t("停止绘制", "Stop"),
+                onCancel: { store.cancelGeneration() }
+            )
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .padding(12)
+        } else if let baseImg = fromImg ?? activeFrame.flatMap({ store.frameImages[$0.id] }) {
             ZStack {
                 Image(nsImage: baseImg)
                     .resizable()
@@ -696,7 +825,7 @@ struct ContentView: View {
                     }
                     .studioPrimaryButton()
                     .controlSize(.large)
-                    .disabled(store.isBusy)
+                    .disabled(store.isBusy || store.isGeneratingFrames)
 
                     Button {
                         store.importFrameImage(for: id)
@@ -831,6 +960,17 @@ struct ContentView: View {
                                         .studioGlassSurface(cornerRadius: 12, interactive: true)
                                     }
                                     .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button(store.t("在访达中显示", "Reveal in Finder")) {
+                                            store.revealInFinder(path: item.path)
+                                        }
+                                        Divider()
+                                        Button(role: .destructive) {
+                                            store.removeRecentProject(item)
+                                        } label: {
+                                            Label(store.t("从最近列表中移除", "Remove from Recent"), systemImage: "trash")
+                                        }
+                                    }
                                 }
                             }
                             .padding(.horizontal, 2)
@@ -840,7 +980,7 @@ struct ContentView: View {
                 }
 
                 Button {
-                    store.selectedSettingsTab = .keys
+                    store.selectedSettingsTab = .image
                     openSettings()
                 } label: {
                     Label(store.t("偏好设置与 API 密钥（仅存本机钥匙串）", "Settings & API Keys (Local Keychain)"), systemImage: "gearshape")

@@ -177,6 +177,16 @@ func generationOrchestratorWorkflow() async throws {
     #expect(reworkRecords.count == 1)
     #expect(reworkRecords[0].archivedPreviousPath != nil)
     #expect(try ws.listHistory(for: "k01").count == 1)
+
+    // Generate remaining with skipExisting: true -> must NOT regenerate k01
+    let remainingRecords = try await GenerationOrchestrator.generate(
+        workspace: ws,
+        provider: provider,
+        skipExisting: true
+    )
+    #expect(remainingRecords.count == 7)
+    #expect(!remainingRecords.contains(where: { $0.frameID == "k01" }))
+    #expect(try ws.listHistory(for: "k01").count == 1)
 }
 
 @Test("OpenAICompatibleStoryteller parses fenced JSON into valid Recipe")
@@ -222,4 +232,73 @@ func credentialValidatorChecks() async throws {
     #expect(badResult.state == .invalid)
     #expect(badResult.httpStatusCode == 403)
     #expect(!badResult.message.contains("bad-key-secret"))
+}
+
+@Test("OpenAIImageProvider generates and edits via OpenAI-compatible endpoints")
+func openAIImageProviderRoundTrip() async throws {
+    let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0A])
+    let respJSON: [String: Any] = [
+        "data": [
+            ["b64_json": fakePNG.base64EncodedString()]
+        ]
+    ]
+    let respData = try JSONSerialization.data(withJSONObject: respJSON)
+    let transport = MockHTTPTransport { req in
+        #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer test-openai-key")
+        return HTTPResponseData(statusCode: 200, body: respData)
+    }
+
+    let provider = OpenAIImageProvider(
+        identifier: "custom",
+        apiKey: "test-openai-key",
+        model: "gpt-image-1",
+        baseURL: "https://proxy.example.com/v1",
+        transport: transport
+    )
+    let anchor = try await provider.generateAnchor(AnchorGenerationRequest(prompt: "Sunny cat window"))
+    #expect(anchor.data == fakePNG)
+    #expect(transport.requests.first?.url?.absoluteString == "https://proxy.example.com/v1/images/generations")
+
+    let edited = try await provider.editFrame(FrameEditRequest(
+        prompt: "Evening lighting",
+        anchorImage: ReferenceImageInput(data: fakePNG, mimeType: "image/png", label: "anchor")
+    ))
+    #expect(edited.data == fakePNG)
+    #expect(transport.requests.last?.url?.absoluteString == "https://proxy.example.com/v1/images/edits")
+}
+
+@Test("CredentialValidator discovers and ranks available models from Gemini and OpenAI endpoints")
+func credentialValidatorParsesAvailableModels() async throws {
+    let geminiJSON: [String: Any] = [
+        "models": [
+            ["name": "models/text-embedding-004", "displayName": "Text Embedding"],
+            ["name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash"],
+            ["name": "models/gemini-nano-banana-2.1", "displayName": "Nano Banana 2.1"],
+        ]
+    ]
+    let geminiBody = try JSONSerialization.data(withJSONObject: geminiJSON)
+    let geminiTransport = MockHTTPTransport { _ in
+        HTTPResponseData(statusCode: 200, body: geminiBody)
+    }
+    let geminiRes = await CredentialValidator.verify(account: .gemini, apiKey: "test-key", transport: geminiTransport)
+    #expect(geminiRes.state == .valid)
+    #expect(geminiRes.availableModels.count == 2)
+    #expect(geminiRes.availableModels.first?.id == "gemini-nano-banana-2.1")
+    #expect(geminiRes.availableModels.first?.isImageCapable == true)
+
+    let openaiJSON: [String: Any] = [
+        "data": [
+            ["id": "text-embedding-3-large"],
+            ["id": "dall-e-3"],
+            ["id": "gpt-4o"],
+            ["id": "models/gemini-4-hydrogen"],
+        ]
+    ]
+    let openaiBody = try JSONSerialization.data(withJSONObject: openaiJSON)
+    let openaiTransport = MockHTTPTransport { _ in
+        HTTPResponseData(statusCode: 200, body: openaiBody)
+    }
+    let storyRes = await CredentialValidator.verify(account: .storyteller, apiKey: "test-key", transport: openaiTransport)
+    #expect(storyRes.state == .valid)
+    #expect(storyRes.availableModels.map(\.id) == ["gemini-4-hydrogen", "gpt-4o"])
 }

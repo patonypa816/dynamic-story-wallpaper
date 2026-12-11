@@ -6,6 +6,7 @@ import SwiftUI
 struct InspectorPanelView: View {
     @Bindable var store: WorkspaceStore
     let activeFrame: KeyframeSpec?
+    @Environment(\.openSettings) private var openSettings
 
     @State private var ideaPrompt: String = ""
     @State private var draftFrameCount: Int = 8
@@ -217,7 +218,7 @@ struct InspectorPanelView: View {
                         }
                         .studioPrimaryButton()
                         .controlSize(.small)
-                        .disabled(store.isBusy)
+                        .disabled(store.isBusy || store.isGeneratingFrames)
 
                         Button {
                             store.importFrameImage(for: frameID)
@@ -264,6 +265,21 @@ struct InspectorPanelView: View {
                                 }
                                 .studioSecondaryButton()
                                 .controlSize(.mini)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    store.deleteHistoryVersion(version, for: frameID)
+                                } label: {
+                                    Label(store.t("删除", "Delete"), systemImage: "trash")
+                                }
+                            }
+                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                Button {
+                                    store.restoreHistoryVersion(version, for: frameID)
+                                } label: {
+                                    Label(store.t("恢复", "Restore"), systemImage: "arrow.uturn.backward")
+                                }
+                                .tint(.green)
                             }
                         }
                     }
@@ -449,6 +465,15 @@ struct InspectorPanelView: View {
                                 }
                                 .buttonStyle(.borderless)
                             }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    guard store.recipe?.styleBible.lockedElements.indices.contains(idx) == true else { return }
+                                    store.recipe?.styleBible.lockedElements.remove(at: idx)
+                                    store.markRecipeDirty()
+                                } label: {
+                                    Label(store.t("删除", "Delete"), systemImage: "trash")
+                                }
+                            }
                         }
                         HStack(spacing: 6) {
                             TextField(
@@ -524,24 +549,6 @@ struct InspectorPanelView: View {
 
                 Section {
                     DisclosureGroup(store.t("模型与分辨率偏好（高级）", "Model & Resolution (Advanced)"), isExpanded: $showAdvancedModel) {
-                        LabeledContent(store.t("生图模型", "Model")) {
-                            TextField(
-                                "",
-                                text: Binding(
-                                    get: { store.recipe?.providers?.imageProvider.model ?? GeminiImageProvider.defaultModel },
-                                    set: { value in
-                                        let current = store.recipe?.providers?.imageProvider.model ?? GeminiImageProvider.defaultModel
-                                        guard current != value else { return }
-                                        if store.recipe?.providers == nil { store.recipe?.providers = ProviderSettings() }
-                                        store.recipe?.providers?.imageProvider.model = value
-                                        store.markRecipeDirty()
-                                    }
-                                ),
-                                prompt: Text(GeminiImageProvider.defaultModel)
-                            )
-                            .studioFormInputField(width: 170)
-                        }
-
                         Picker(store.t("画质档位", "Quality"), selection: Binding(
                             get: { store.recipe?.canvas.imageSize ?? .k2 },
                             set: { newVal in
@@ -556,19 +563,29 @@ struct InspectorPanelView: View {
                         }
                         .pickerStyle(.segmented)
 
-                        Picker(store.t("接口兼容", "API Style"), selection: Binding(
-                            get: { store.recipe?.providers?.imageProvider.apiStyle ?? .interactions },
-                            set: { style in
-                                let current = store.recipe?.providers?.imageProvider.apiStyle ?? .interactions
-                                guard current != style else { return }
-                                if store.recipe?.providers == nil { store.recipe?.providers = ProviderSettings() }
-                                store.recipe?.providers?.imageProvider.apiStyle = style
-                                store.markRecipeDirty()
-                            }
-                        )) {
-                            Text(store.t("官方默认接口", "Official Interactions")).tag(GeminiAPIStyle.interactions)
-                            Text(store.t("代理兼容模式", "Proxy Compatible")).tag(GeminiAPIStyle.generateContent)
+                        LabeledContent(store.t("当前生图引擎", "Image Model")) {
+                            Text("\(store.imagePreset.displayName(in: store.appLanguage)) · \(store.imageModel)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
+
+                        LabeledContent(store.t("当前编剧模型", "Storyteller")) {
+                            Text("\(store.storytellerPreset.displayName(in: store.appLanguage)) · \(store.storytellerModel)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Button {
+                            store.selectedSettingsTab = .image
+                            openSettings()
+                        } label: {
+                            Label(store.t("在偏好设置中切换模型与密钥...", "Configure Models & Keys in Settings..."), systemImage: "gearshape")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .studioSecondaryButton()
+                        .controlSize(.small)
                     }
                 }
             }

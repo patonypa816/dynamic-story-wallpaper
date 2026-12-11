@@ -1,15 +1,20 @@
 import DynamicStoryCore
 import SwiftUI
 
-/// Native macOS Settings window content (hosted directly inside the `Settings` scene, ⌘,).
-/// Uses a top-level `TabView` with no `NavigationStack` so macOS automatically renders
-/// authentic toolbar-style preference tabs with SF Symbol icons and unclipped titles.
+/// Native macOS Settings window (⌘,) organized in three authentic toolbar tabs:
+/// 1. General (Language & Preview)
+/// 2. Storyteller (Director LLM — OpenAI-compatible presets + Other/Custom)
+/// 3. Image Model (Multi-provider image generation — Gemini, OpenAI, Other/Custom)
 struct SettingsView: View {
     @Bindable var store: WorkspaceStore
 
     @State private var keyInputs: [CredentialAccount: String] = [:]
     @State private var savedKeys: [CredentialAccount: String] = [:]
     @State private var revealedAccounts: Set<CredentialAccount> = []
+    @State private var isEditingCustomStorytellerModel: Bool = false
+    @State private var isEditingCustomImageModel: Bool = false
+
+    private static let customModelSentinel = "__dsw_custom_model__"
 
     var body: some View {
         TabView(selection: $store.selectedSettingsTab) {
@@ -19,13 +24,19 @@ struct SettingsView: View {
                 }
                 .tag(SettingsTab.general)
 
-            keysTab
+            storytellerTab
                 .tabItem {
-                    Label(store.t("API 密钥", "API Keys"), systemImage: "key.fill")
+                    Label(store.t("编剧模型", "Storyteller"), systemImage: "text.book.closed")
                 }
-                .tag(SettingsTab.keys)
+                .tag(SettingsTab.storyteller)
+
+            imageModelTab
+                .tabItem {
+                    Label(store.t("生图模型", "Image Model"), systemImage: "paintbrush.pointed")
+                }
+                .tag(SettingsTab.image)
         }
-        .frame(width: 580, height: store.selectedSettingsTab == .keys ? 560 : 380)
+        .frame(width: 600, height: settingsWindowHeight)
         .animation(.snappy(duration: 0.2), value: store.selectedSettingsTab)
         .overlay(alignment: .bottom) {
             if let msg = store.settingsStatusMessage {
@@ -53,6 +64,14 @@ struct SettingsView: View {
         }
     }
 
+    private var settingsWindowHeight: CGFloat {
+        switch store.selectedSettingsTab {
+        case .general: return 380
+        case .storyteller: return isEditingCustomStorytellerModel ? 510 : 470
+        case .image: return isEditingCustomImageModel ? 550 : 510
+        }
+    }
+
     private func loadExistingKeysIntoFields() {
         for account in CredentialAccount.allCases {
             let stored = store.loadKeychainSecretForSettings(for: account)
@@ -63,7 +82,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - General Tab (Language & Preview Preferences)
+    // MARK: - Tab 1: General
 
     private var generalTab: some View {
         Form {
@@ -118,32 +137,295 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
     }
 
-    // MARK: - API Keys Tab (Local macOS Keychain + Eye Toggle + Live Verification)
+    // MARK: - Tab 2: Storyteller (Director LLM)
 
-    private var keysTab: some View {
-        Form {
-            credentialSection(
-                account: .gemini,
-                placeholder: store.t("粘贴你的 Gemini API Key", "Paste your Gemini API Key")
-            )
+    private var storytellerTab: some View {
+        let choices = store.storytellerModelChoices()
+        let isRefreshing = store.verifyingAccounts.contains(.storyteller)
+            || (store.storytellerPreset == .gemini && store.verifyingAccounts.contains(.gemini))
+
+        return Form {
+            Section {
+                Picker(store.t("服务商", "Provider"), selection: Binding(
+                    get: { store.storytellerPreset },
+                    set: {
+                        isEditingCustomStorytellerModel = false
+                        store.applyStorytellerPreset($0)
+                    }
+                )) {
+                    ForEach(StorytellerPreset.allCases) { preset in
+                        Text(preset.displayName(in: store.appLanguage)).tag(preset)
+                    }
+                }
+
+                LabeledContent(store.t("接口地址", "Base URL")) {
+                    TextField(
+                        "",
+                        text: $store.storytellerBaseURL,
+                        prompt: Text("https://api.example.com/v1")
+                    )
+                    .studioFormInputField(width: 340)
+                }
+
+                modelPickerRow(
+                    label: store.t("模型名称", "Model"),
+                    selection: $store.storytellerModel,
+                    options: choices.models,
+                    isLive: choices.isLive,
+                    isRefreshing: isRefreshing,
+                    groupImageCapable: false,
+                    isCustomMode: $isEditingCustomStorytellerModel,
+                    customPlaceholder: store.storytellerPreset.defaultModel.isEmpty ? "model-id" : store.storytellerPreset.defaultModel,
+                    onRefresh: {
+                        let hasOwn = store.credentialStatuses.first(where: { $0.account == .storyteller })?.configured == true
+                        let target: CredentialAccount = hasOwn ? .storyteller : (store.storytellerPreset == .gemini ? .gemini : .storyteller)
+                        store.verifyCredential(for: target, announceToast: true)
+                    }
+                )
+            } header: {
+                Text(store.t("编剧总控（分镜与剧情策划）", "Storyteller Director (Storyboard LLM)"))
+            } footer: {
+                if choices.isLive {
+                    Text(store.t(
+                        "已从当前 API 自动拉取 \(choices.models.count) 个可用编剧模型，直接从下拉菜单选择即可。",
+                        "Loaded \(choices.models.count) available storyteller models directly from your API."
+                    ))
+                } else {
+                    Text(store.t(
+                        "兼容所有 OpenAI Chat Completions 协议模型。保存 API 密钥后将自动拉取账号下全部可用模型供选择。",
+                        "Works with any OpenAI Chat Completions endpoint. Save your API key to automatically load all available models."
+                    ))
+                }
+            }
 
             credentialSection(
                 account: .storyteller,
-                placeholder: store.t("可选，留空默认复用 Gemini / OpenAI Key", "Optional (falls back to Gemini / OpenAI key)")
-            )
-
-            credentialSection(
-                account: .openai,
-                placeholder: store.t("可选，输入 OpenAI API Key", "Optional OpenAI API Key")
+                headerTitle: store.t("编剧 API 密钥", "Storyteller API Key"),
+                placeholder: store.t("输入编剧服务商 API Key（留空自动复用 Gemini / OpenAI 密钥）", "Paste Storyteller API Key (falls back to Gemini/OpenAI key)"),
+                footerText: store.t(
+                    "保存后自动验证连通性并拉取该 API 下的可用模型列表，密钥仅存本机 macOS 钥匙串。",
+                    "Saving verifies connectivity and loads available models automatically. Stored strictly in macOS Keychain."
+                )
             )
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
     }
 
+    // MARK: - Tab 3: Image Model (Multi-Provider Artist)
+
+    private var imageModelTab: some View {
+        let preset = store.imagePreset
+        let choices = store.imageModelChoices()
+        let isRefreshing = store.verifyingAccounts.contains(preset.credentialAccount)
+
+        return Form {
+            Section {
+                Picker(store.t("生图服务商", "Image Provider"), selection: Binding(
+                    get: { store.imagePreset },
+                    set: {
+                        isEditingCustomImageModel = false
+                        store.applyImagePreset($0)
+                    }
+                )) {
+                    ForEach(ImageProviderPreset.allCases) { item in
+                        Text(item.displayName(in: store.appLanguage)).tag(item)
+                    }
+                }
+
+                modelPickerRow(
+                    label: store.t("生图模型", "Image Model"),
+                    selection: $store.imageModel,
+                    options: choices.models,
+                    isLive: choices.isLive,
+                    isRefreshing: isRefreshing,
+                    groupImageCapable: true,
+                    isCustomMode: $isEditingCustomImageModel,
+                    customPlaceholder: preset.defaultModel.isEmpty ? "e.g. gpt-image-1 / flux-pro" : preset.defaultModel,
+                    onRefresh: {
+                        store.verifyCredential(for: preset.credentialAccount, announceToast: true)
+                    }
+                )
+
+                if preset == .gemini {
+                    Picker(store.t("接口协议", "API Style"), selection: $store.imageGeminiAPIStyle) {
+                        Text(store.t("官方 Interactions API（推荐）", "Official Interactions API (Recommended)")).tag(GeminiAPIStyle.interactions)
+                        Text(store.t("经典 generateContent（兼容中转）", "Classic generateContent (Proxy)")).tag(GeminiAPIStyle.generateContent)
+                    }
+
+                    LabeledContent(store.t("代理地址（可选）", "Custom Base URL")) {
+                        TextField(
+                            "",
+                            text: $store.imageBaseURL,
+                            prompt: Text(GeminiImageProvider.defaultBaseURL)
+                        )
+                        .studioFormInputField(width: 340)
+                    }
+                } else {
+                    LabeledContent(store.t("接口地址", "Base URL")) {
+                        TextField(
+                            "",
+                            text: $store.imageBaseURL,
+                            prompt: Text(preset == .openai ? OpenAIImageProvider.defaultBaseURL : "https://your-api-gateway/v1")
+                        )
+                        .studioFormInputField(width: 340)
+                    }
+                }
+            } header: {
+                Text(store.t("画师引擎配置", "Image Generator"))
+            } footer: {
+                if choices.isLive {
+                    Text(store.t(
+                        "已从当前 API 自动拉取 \(choices.models.count) 个可用模型（推荐生图模型已置顶），切换或保存密钥时自动更新。",
+                        "Loaded \(choices.models.count) live models from your API (recommended image models listed first)."
+                    ))
+                } else if preset == .other {
+                    Text(store.t(
+                        "「其他」支持所有兼容 OpenAI Images / Edits 协议的第三方生图服务或自建网关；填写地址并保存密钥后将自动拉取可用模型。",
+                        "Other supports any OpenAI Images / Edits compatible gateway; save your key to load available models."
+                    ))
+                } else if preset == .gemini {
+                    Text(store.t(
+                        "Gemini 原生支持多图参考编辑与 1K/2K/4K 高清直出；保存密钥后自动拉取账号下全部可用模型。",
+                        "Gemini supports multi-reference editing and 1K/2K/4K output. Save your key to load available models."
+                    ))
+                } else {
+                    Text(store.t(
+                        "支持 OpenAI 官方 Images / Edits 接口及兼容中转地址；保存密钥后自动拉取可用模型。",
+                        "Supports OpenAI Images / Edits and compatible gateways. Save your key to load available models."
+                    ))
+                }
+            }
+
+            credentialSection(
+                account: preset.credentialAccount,
+                headerTitle: store.t("当前服务商 API 密钥", "Provider API Key"),
+                placeholder: store.t("粘贴该服务商的 API Key", "Paste your API Key for this provider"),
+                footerText: store.t(
+                    "保存后自动验证并拉取可用模型；每个服务商密钥独立保存于本机 macOS 钥匙串（与 dsw CLI 共享）。",
+                    "Saving verifies and fetches available models automatically; each provider key is stored independently in macOS Keychain."
+                )
+            )
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    // MARK: - Reusable Native Live-Model Dropdown Picker
+
+    @ViewBuilder
+    private func modelPickerRow(
+        label: String,
+        selection: Binding<String>,
+        options: [ProviderModelOption],
+        isLive: Bool,
+        isRefreshing: Bool,
+        groupImageCapable: Bool,
+        isCustomMode: Binding<Bool>,
+        customPlaceholder: String,
+        onRefresh: @escaping () -> Void
+    ) -> some View {
+        let currentValue = selection.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let knownIDs = Set(options.map(\.id))
+        let hasCurrentOutsideList = !currentValue.isEmpty && !knownIDs.contains(currentValue)
+
+        let pickerBinding = Binding<String>(
+            get: {
+                if isCustomMode.wrappedValue {
+                    return Self.customModelSentinel
+                }
+                if !currentValue.isEmpty {
+                    return currentValue
+                }
+                return options.first?.id ?? Self.customModelSentinel
+            },
+            set: { picked in
+                if picked == Self.customModelSentinel {
+                    isCustomMode.wrappedValue = true
+                } else {
+                    isCustomMode.wrappedValue = false
+                    selection.wrappedValue = picked
+                }
+            }
+        )
+
+        LabeledContent(label) {
+            HStack(spacing: 6) {
+                Picker("", selection: pickerBinding) {
+                    if hasCurrentOutsideList {
+                        Text(currentValue).tag(currentValue)
+                        Divider()
+                    }
+
+                    if groupImageCapable {
+                        let imageModels = options.filter(\.isImageCapable)
+                        let otherModels = options.filter { !$0.isImageCapable }
+                        if !imageModels.isEmpty {
+                            Section(store.t("推荐生图模型", "Recommended Image Models")) {
+                                ForEach(imageModels) { item in
+                                    Text(item.menuLabel).tag(item.id)
+                                }
+                            }
+                        }
+                        if !otherModels.isEmpty {
+                            Section(isLive ? store.t("API 返回的其他模型", "Other Available Models") : store.t("其他模型", "Other Models")) {
+                                ForEach(otherModels) { item in
+                                    Text(item.menuLabel).tag(item.id)
+                                }
+                            }
+                        }
+                    } else if !options.isEmpty {
+                        Section(isLive ? store.t("API 可用模型", "Available from API") : store.t("常用预设模型", "Common Presets")) {
+                            ForEach(options) { item in
+                                Text(item.menuLabel).tag(item.id)
+                            }
+                        }
+                    }
+
+                    Divider()
+                    Text(store.t("手动输入其他模型 ID…", "Custom Model ID…"))
+                        .tag(Self.customModelSentinel)
+                }
+                .labelsHidden()
+                .frame(maxWidth: 308, alignment: .trailing)
+
+                Button(action: onRefresh) {
+                    if isRefreshing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 16, height: 16)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 16, height: 16)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isRefreshing)
+                .help(store.t("重新拉取该 API 下的可用模型", "Refresh available models from this API"))
+            }
+        }
+
+        if isCustomMode.wrappedValue {
+            LabeledContent(store.t("自定义模型 ID", "Custom Model ID")) {
+                TextField(
+                    "",
+                    text: selection,
+                    prompt: Text(customPlaceholder)
+                )
+                .studioFormInputField(width: 340)
+            }
+        }
+    }
+
+    // MARK: - Reusable Native Keychain Credential Section
+
     private func credentialSection(
         account: CredentialAccount,
-        placeholder: String
+        headerTitle: String,
+        placeholder: String,
+        footerText: String
     ) -> some View {
         let status = store.credentialStatuses.first(where: { $0.account == account })
         let isConfigured = status?.configured ?? false
@@ -175,7 +457,6 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 8) {
-                // Editable password field with classic show/hide eye toggle
                 HStack(spacing: 6) {
                     Group {
                         if isRevealed {
@@ -255,14 +536,9 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text(store.credentialDisplayName(account))
+            Text(headerTitle)
         } footer: {
-            if account == .gemini {
-                Text(store.t(
-                    "保存后会自动调用免费只读接口验证是否生效（不消耗生图额度）。密钥仅保存在本机 macOS 钥匙串并与 dsw CLI 共享。",
-                    "Automatically verifies via a free read-only check after saving (zero image quota used). Keys stay strictly in macOS Login Keychain."
-                ))
-            }
+            Text(footerText)
         }
     }
 
