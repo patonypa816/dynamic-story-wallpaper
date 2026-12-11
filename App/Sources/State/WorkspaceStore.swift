@@ -3,29 +3,16 @@ import DynamicStoryCore
 import Foundation
 import Observation
 
-enum StudioSection: String, CaseIterable, Identifiable, Hashable {
-    case setup
-    case storyboard
-    case review
-    case export
+enum InspectorTab: String, CaseIterable, Identifiable, Hashable {
+    case frame
+    case project
 
     var id: String { rawValue }
 
     func title(in lang: AppLanguage) -> String {
         switch self {
-        case .setup: return lang.t("项目与配置", "Project & Setup")
-        case .storyboard: return lang.t("分镜表", "Storyboard")
-        case .review: return lang.t("审片工作台", "Review Studio")
-        case .export: return lang.t("导出与分享", "Export & Share")
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .setup: return "slider.horizontal.3"
-        case .storyboard: return "list.bullet.rectangle.portrait"
-        case .review: return "film"
-        case .export: return "square.and.arrow.up"
+        case .frame: return lang.t("这一张", "This Frame")
+        case .project: return lang.t("整套壁纸", "Wallpaper")
         }
     }
 }
@@ -39,10 +26,13 @@ final class WorkspaceStore {
 
     var workspace: ProjectWorkspace?
     var recipe: Recipe?
-    var selectedSection: StudioSection = .review
     var selectedFrameID: String?
+    var inspectorTab: InspectorTab = .frame
+    var showInspector: Bool = true
+    var showExportSheet: Bool = false
+    var showSettingsSheet: Bool = false
 
-    // Preview & 24-hour scrubber state
+    // Preview & 24h / solar scrubber state
     var currentMinute: Double = 13.5 * 60.0
     var showSafeAreaOverlay: Bool = true
     var isPlayingTimeline: Bool = false
@@ -60,8 +50,6 @@ final class WorkspaceStore {
     var busyMessage: String = ""
     var statusBanner: String?
     var errorMessage: String?
-    var showSettingsSheet: Bool = false
-    var showInspector: Bool = true
 
     private var playbackTask: Task<Void, Never>?
     private var bannerDismissTask: Task<Void, Never>?
@@ -72,12 +60,103 @@ final class WorkspaceStore {
         autoOpenCommandLineProjectIfProvided()
     }
 
+    // MARK: - Human-Friendly Copy Helpers
+
+    func t(_ zh: String, _ en: String) -> String {
+        appLanguage.t(zh, en)
+    }
+
+    func modeLabel(_ mode: WallpaperMode) -> String {
+        switch mode {
+        case .lighting: return t("平滑光影渐变", "Smooth Lighting")
+        case .comic: return t("定时切换画面", "Story Panels")
+        }
+    }
+
+    func driverLabel(_ driver: ScheduleDriver) -> String {
+        switch driver {
+        case .time: return t("按 24 小时", "24-Hour Clock")
+        case .solar: return t("随日出日落", "Sunrise & Sunset")
+        }
+    }
+
+    func solarPhaseLabel(_ phase: SolarPhase) -> String {
+        switch phase {
+        case .dawn:      return t("拂晓微光", "Dawn")
+        case .sunrise:   return t("日出时分", "Sunrise")
+        case .morning:   return t("明朗上午", "Morning")
+        case .noon:      return t("正午日光", "Noon")
+        case .afternoon: return t("温暖午后", "Afternoon")
+        case .sunset:    return t("黄昏日落", "Sunset")
+        case .dusk:      return t("蓝调暮色", "Dusk")
+        case .night:     return t("静谧深夜", "Night")
+        }
+    }
+
+    func solarPhaseIcon(_ phase: SolarPhase) -> String {
+        switch phase {
+        case .dawn:      return "sun.horizon"
+        case .sunrise:   return "sunrise.fill"
+        case .morning:   return "sun.min.fill"
+        case .noon:      return "sun.max.fill"
+        case .afternoon: return "sun.haze.fill"
+        case .sunset:    return "sunset.fill"
+        case .dusk:      return "moon.haze.fill"
+        case .night:     return "moon.stars.fill"
+        }
+    }
+
+    func qaStatusLabel(_ status: QAStatus) -> String {
+        switch status {
+        case .passed: return t("对齐完美", "Aligned")
+        case .autoAligned: return t("已自动校准", "Auto-Aligned")
+        case .needsAutoAlign: return t("轻微偏移", "Slightly Shifted")
+        case .rejected: return t("建议重画", "Needs Redraw")
+        case .missing: return t("等待画面", "Missing")
+        }
+    }
+
+    func humanQASummary(_ qa: FrameQAResult) -> String {
+        if qa.frameID == qaReport?.anchorFrameID {
+            return t("基准底图，其余画面会以它的构图为准保持对齐。", "Reference anchor frame for keeping the scene aligned.")
+        }
+        switch qa.status {
+        case .passed:
+            return t(
+                String(format: "构图严丝合缝（几乎零偏移，匹配度 %.0f%%），过渡不会重影。", qa.edgeSimilarity * 100),
+                String(format: "Perfectly aligned (%.0f%% match) for ghost-free transitions.", qa.edgeSimilarity * 100)
+            )
+        case .autoAligned:
+            return t(
+                String(format: "已自动校准 %.1f 像素的微小偏移，原图已备份在历史版本中。", qa.offsetMagnitude),
+                String(format: "Automatically corrected a %.1f px shift; original backed up in History.", qa.offsetMagnitude)
+            )
+        case .needsAutoAlign:
+            return t(
+                String(format: "画面轻微偏移了 %.1f 像素，点「自动校准」即可一键修齐。", qa.offsetMagnitude),
+                String(format: "Shifted by %.1f px. Click Auto-Align to fix automatically.", qa.offsetMagnitude)
+            )
+        case .rejected:
+            return t("构图变化较大，过渡可能会出现重影，建议重新生成这一张。", "Composition drifted too much and may cause ghosting. Redrawing this frame is recommended.")
+        case .missing:
+            return t("这张画面还没有图片。", "No image has been added for this moment yet.")
+        }
+    }
+
+    func credentialDisplayName(_ account: CredentialAccount) -> String {
+        switch account {
+        case .gemini: return t("Gemini 生图密钥", "Gemini Image API Key")
+        case .storyteller: return t("AI 编剧密钥（可选）", "Storyteller LLM Key (Optional)")
+        case .openai: return t("OpenAI 密钥（预留）", "OpenAI Key (Optional)")
+        }
+    }
+
     func showToast(_ message: String) {
         statusBanner = message
         errorMessage = nil
         bannerDismissTask?.cancel()
         bannerDismissTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3.0))
+            try? await Task.sleep(for: .seconds(3.2))
             guard !Task.isCancelled else { return }
             self?.statusBanner = nil
         }
@@ -89,70 +168,41 @@ final class WorkspaceStore {
             let path = args[idx + 1]
             if let ws = try? ProjectWorkspace.open(at: URL(fileURLWithPath: path)) {
                 try? loadWorkspace(ws)
-                selectedSection = .review
             }
         }
-        if let idx = args.firstIndex(of: "--section"), idx + 1 < args.count {
-            if let sec = StudioSection(rawValue: args[idx + 1]) {
-                selectedSection = sec
+        if let idx = args.firstIndex(of: "--inspector"), idx + 1 < args.count {
+            if let tab = InspectorTab(rawValue: args[idx + 1]) {
+                inspectorTab = tab
             }
-        }
-    }
-
-    func t(_ zh: String, _ en: String) -> String {
-        appLanguage.t(zh, en)
-    }
-
-    func modeLabel(_ mode: WallpaperMode) -> String {
-        switch mode {
-        case .lighting: return t("光影线", "Lighting")
-        case .comic: return t("漫画线", "Comic")
-        }
-    }
-
-    func qaStatusLabel(_ status: QAStatus) -> String {
-        switch status {
-        case .passed: return t("通过", "Passed")
-        case .autoAligned: return t("已自动对齐", "Auto-Aligned")
-        case .needsAutoAlign: return t("待微调对齐", "Needs Auto-Align")
-        case .rejected: return t("偏移拦截", "Rejected")
-        case .missing: return t("缺失帧", "Missing")
-        }
-    }
-
-    func credentialDisplayName(_ account: CredentialAccount) -> String {
-        switch account {
-        case .gemini: return t("Gemini 生图 / 编辑 API", "Gemini Image API")
-        case .storyteller: return t("编剧大模型（OpenAI 兼容）", "Storyteller LLM (OpenAI-Compatible)")
-        case .openai: return t("OpenAI 图像 API（预留）", "OpenAI Images API (Optional)")
         }
     }
 
     // MARK: - Workspace Lifecycle
 
-    func promptCreateNewProject(mode: WallpaperMode) {
+    func promptCreateNewProject(mode: WallpaperMode, driver: ScheduleDriver? = nil) {
         let panel = NSOpenPanel()
         panel.title = t(
-            "选择或新建文件夹以初始化「\(modeLabel(mode))」项目",
-            "Choose or Create Folder for New \(mode.rawValue.capitalized) Project"
+            "选择一个文件夹来保存这套「\(modeLabel(mode))」壁纸",
+            "Choose a Folder for Your New \(modeLabel(mode)) Wallpaper"
         )
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        panel.prompt = t("在此初始化", "Initialize Here")
+        panel.prompt = t("创建在这里", "Create Here")
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let fallback = t("未命名动态壁纸", "Untitled Wallpaper")
+            let fallback = t("我的动态壁纸", "My Dynamic Wallpaper")
             let title = url.lastPathComponent.isEmpty ? fallback : url.lastPathComponent
             let ws = try ProjectWorkspace.initialize(at: url, title: title, mode: mode, overwrite: false)
+            if let driver {
+                var loaded = try ws.loadRecipe()
+                loaded.schedule.driver = driver
+                try ws.saveRecipe(loaded)
+            }
             try loadWorkspace(ws)
-            selectedSection = .setup
-            statusBanner = t(
-                "已初始化\(modeLabel(mode))项目：\(ws.rootURL.path)",
-                "Initialized \(mode.rawValue) project at \(ws.rootURL.path)"
-            )
-            errorMessage = nil
+            inspectorTab = .project
+            showToast(t("已创建壁纸项目「\(title)」", "Created wallpaper project '\(title)'"))
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -160,25 +210,17 @@ final class WorkspaceStore {
 
     func promptOpenProject() {
         let panel = NSOpenPanel()
-        panel.title = t(
-            "打开项目文件夹（包含 project.json）",
-            "Open Project Folder (containing project.json)"
-        )
+        panel.title = t("打开壁纸项目文件夹", "Open Wallpaper Project Folder")
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
-        panel.prompt = t("打开项目", "Open Project")
+        panel.prompt = t("打开", "Open")
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let ws = try ProjectWorkspace.open(at: url)
             try loadWorkspace(ws)
-            selectedSection = .review
-            statusBanner = t(
-                "已打开项目：\(ws.rootURL.lastPathComponent)",
-                "Opened project: \(ws.rootURL.lastPathComponent)"
-            )
-            errorMessage = nil
+            showToast(t("已打开「\(recipe?.title ?? ws.rootURL.lastPathComponent)」", "Opened '\(recipe?.title ?? ws.rootURL.lastPathComponent)'"))
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -224,11 +266,75 @@ final class WorkspaceStore {
         do {
             try ws.saveRecipe(recipe)
             validationReport = RecipeValidator.validate(recipe, workspace: ws)
-            statusBanner = t("已保存 project.json", "Saved project.json")
-            errorMessage = nil
+            showToast(t("已保存修改", "Changes saved"))
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - Keyframe Editing
+
+    var sortedKeyframes: [KeyframeSpec] {
+        (recipe?.keyframes ?? []).sorted { $0.time < $1.time }
+    }
+
+    var missingFrameCount: Int {
+        guard let recipe else { return 0 }
+        return recipe.keyframes.filter { frameImages[$0.id] == nil }.count
+    }
+
+    func selectFrame(_ kf: KeyframeSpec) {
+        stopTimelinePlayback()
+        selectedFrameID = kf.id
+        currentMinute = Double(kf.time.minutesSinceMidnight)
+    }
+
+    func addKeyframe() {
+        guard var current = recipe else { return }
+        var nextNum = current.keyframes.count + 1
+        var candidateID = String(format: "k%02d", nextNum)
+        let existingIDs = Set(current.keyframes.map(\.id))
+        while existingIDs.contains(candidateID) {
+            nextNum += 1
+            candidateID = String(format: "k%02d", nextNum)
+        }
+        let lastMinutes = current.keyframes.map(\.time.minutesSinceMidnight).max() ?? 480
+        var newMinutes = (lastMinutes + 60) % 1440
+        let existingMinutes = Set(current.keyframes.map(\.time.minutesSinceMidnight))
+        while existingMinutes.contains(newMinutes) {
+            newMinutes = (newMinutes + 30) % 1440
+        }
+        let newTime = TimeOfDay(minutesSinceMidnight: newMinutes)
+        let newFrame = KeyframeSpec(
+            id: candidateID,
+            time: newTime,
+            light: t("自然过渡光线", "Natural transitional lighting"),
+            action: t("描述这一刻的画面变化", "Describe what happens in this moment"),
+            reference: current.mode == .comic ? .anchorAndPrevious : .anchor,
+            solarPhase: SolarPhase.inferred(from: newTime)
+        )
+        current.keyframes.append(newFrame)
+        if current.mode == .comic {
+            current.schedule.targetFrameCount = current.keyframes.count
+        }
+        recipe = current
+        selectFrame(newFrame)
+        inspectorTab = .frame
+        saveCurrentRecipe()
+    }
+
+    func deleteKeyframe(id: String) {
+        guard var current = recipe, current.keyframes.count > 2,
+              let idx = current.keyframes.firstIndex(where: { $0.id == id }) else { return }
+        current.keyframes.remove(at: idx)
+        if current.mode == .comic {
+            current.schedule.targetFrameCount = current.keyframes.count
+        }
+        recipe = current
+        if selectedFrameID == id {
+            selectedFrameID = current.keyframes.first?.id
+        }
+        saveCurrentRecipe()
     }
 
     // MARK: - Reference & BYO Frame Import
@@ -237,8 +343,8 @@ final class WorkspaceStore {
         guard let ws = workspace, var current = recipe else { return }
         let panel = NSOpenPanel()
         panel.title = role == .anchor
-            ? t("选择自有母图（照片或画作）", "Select Anchor Photo or Artwork")
-            : t("选择角色或风格参考图", "Select Character / Style Reference")
+            ? t("选择一张照片作为起始底图", "Choose a Photo as Your Starting Anchor")
+            : t("选择角色或画风参考图", "Choose a Character or Style Reference")
         panel.allowedContentTypes = [.png, .jpeg, .heic, .webP]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -259,8 +365,7 @@ final class WorkspaceStore {
             recipe = current
             try ws.saveRecipe(current)
             reloadFromDisk()
-            statusBanner = t("已导入参考图 -> \(rel)", "Imported reference -> \(rel)")
-            errorMessage = nil
+            showToast(t("已导入参考图片", "Imported reference image"))
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -269,7 +374,7 @@ final class WorkspaceStore {
     func importFrameImage(for frameID: String) {
         guard let ws = workspace else { return }
         let panel = NSOpenPanel()
-        panel.title = t("为帧 \(frameID) 导入本地图片（BYO-Images）", "Import Image for Frame \(frameID) (BYO-Images)")
+        panel.title = t("选择本地图片放入这一幕", "Choose a Local Image for This Moment")
         panel.allowedContentTypes = [.png, .jpeg, .heic, .webP]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -280,11 +385,7 @@ final class WorkspaceStore {
             let ext = url.pathExtension.isEmpty ? "png" : url.pathExtension.lowercased()
             _ = try ws.saveFrameImage(data, for: frameID, fileExtension: ext)
             reloadFromDisk()
-            statusBanner = t(
-                "已为「\(frameID)」导入图片（旧版已自动归档至 history/）",
-                "Imported image for '\(frameID)' (previous archived to history/)"
-            )
-            errorMessage = nil
+            showToast(t("已更新画面（旧版已自动保留在历史记录）", "Updated frame (previous version kept in History)"))
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -295,11 +396,7 @@ final class WorkspaceStore {
         do {
             _ = try ws.restoreHistory(version, for: frameID)
             reloadFromDisk()
-            statusBanner = t(
-                "已将「\(frameID)」回退到历史版本 \(version.filename)",
-                "Restored \(version.filename) for '\(frameID)'"
-            )
-            errorMessage = nil
+            showToast(t("已恢复到选中的历史版本", "Restored selected historical version"))
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -308,8 +405,8 @@ final class WorkspaceStore {
     // MARK: - Timeline Playback
 
     var activeKeyframeAtCurrentTime: KeyframeSpec? {
-        guard let recipe, !recipe.keyframes.isEmpty else { return nil }
-        let sorted = recipe.keyframes.sorted { $0.time < $1.time }
+        let sorted = sortedKeyframes
+        guard !sorted.isEmpty else { return nil }
         let minute = Int(currentMinute.rounded()) % 1440
         var active = sorted.last!
         for kf in sorted {
@@ -352,7 +449,7 @@ final class WorkspaceStore {
         guard let ws = workspace, let current = recipe else { return }
         saveCurrentRecipe()
         isBusy = true
-        busyMessage = t("正在调用编剧大模型生成分镜表...", "Generating storyboard with LLM...")
+        busyMessage = t("AI 正在构思全天分镜...", "Drafting your 24-hour storyboard...")
         errorMessage = nil
 
         Task {
@@ -367,16 +464,14 @@ final class WorkspaceStore {
                     nightStart: current.schedule.nightRange.start,
                     nightEnd: current.schedule.nightRange.end
                 ))
+                draft.schedule.driver = current.schedule.driver
                 draft.providers = current.providers
                 draft.references = current.references
                 try ws.saveRecipe(draft)
                 self.recipe = draft
                 self.selectedFrameID = draft.keyframes.first?.id
                 self.reloadFromDisk()
-                self.statusBanner = self.t(
-                    "已生成 \(draft.keyframes.count) 帧分镜表「\(draft.title)」",
-                    "Generated \(draft.keyframes.count)-frame storyboard '\(draft.title)'."
-                )
+                self.showToast(self.t("已生成 \(draft.keyframes.count) 幕分镜方案", "Drafted \(draft.keyframes.count) storyboard scenes"))
             } catch {
                 self.errorMessage = error.localizedDescription
             }
@@ -390,8 +485,8 @@ final class WorkspaceStore {
         saveCurrentRecipe()
         isBusy = true
         busyMessage = anchorOnly
-            ? t("正在试拍首张母图（Anchor）...", "Generating anchor frame...")
-            : (targetFrameID.map { t("正在单帧重绘 \($0)...", "Regenerating \($0)...") } ?? t("正在批量生成关键帧...", "Generating keyframes..."))
+            ? t("正在试画第一张底图...", "Generating your first anchor image...")
+            : (targetFrameID != nil ? t("正在重画这一张...", "Redrawing this frame...") : t("正在生成全套画面...", "Generating wallpaper frames..."))
         errorMessage = nil
 
         Task {
@@ -409,19 +504,16 @@ final class WorkspaceStore {
                     provider: provider,
                     targetFrameID: targetFrameID,
                     anchorOnly: anchorOnly
-                ) { cur, total, id in
+                ) { cur, total, _ in
                     Task { @MainActor in
                         self.busyMessage = self.t(
-                            "正在生成 [\(cur)/\(total)] \(id)...",
-                            "Generating [\(cur)/\(total)] \(id)..."
+                            "正在绘制第 \(cur) / \(total) 张画面...",
+                            "Drawing frame \(cur) of \(total)..."
                         )
                     }
                 }
                 self.reloadFromDisk()
-                self.statusBanner = self.t(
-                    "已通过 \(imgCfg.model) 生成 \(records.count) 张画面。",
-                    "Generated \(records.count) frame(s) via \(imgCfg.model)."
-                )
+                self.showToast(self.t("已完成 \(records.count) 张画面生成", "Generated \(records.count) frame(s)"))
             } catch {
                 self.errorMessage = error.localizedDescription
             }
@@ -435,8 +527,8 @@ final class WorkspaceStore {
         saveCurrentRecipe()
         isBusy = true
         busyMessage = autoAlign
-            ? t("正在执行对齐质检并自动微调...", "Running QA & auto-aligning...")
-            : t("正在执行边缘梯度对齐质检...", "Running alignment QA...")
+            ? t("正在检查并自动对齐微小偏移...", "Checking & auto-aligning frames...")
+            : t("正在检查画面是否对齐...", "Checking frame alignment...")
         errorMessage = nil
 
         Task.detached { [ws] in
@@ -450,12 +542,14 @@ final class WorkspaceStore {
                 await MainActor.run {
                     self.qaReport = report
                     self.reloadFromDisk()
-                    self.statusBanner = report.passed
-                        ? self.t("质检通过（已校验 \(report.frames.count) 帧）。", "QA Passed (\(report.frames.count) frames verified).")
-                        : self.t(
-                            "质检发现问题：\(report.rejectedCount) 帧拦截，\(report.missingCount) 帧缺失，\(report.needsAutoAlignCount) 帧待自动微调。",
-                            "QA found issues: \(report.rejectedCount) rejected, \(report.missingCount) missing, \(report.needsAutoAlignCount) need auto-align."
-                        )
+                    if report.passed {
+                        self.showToast(self.t("全部 \(report.frames.count) 张画面检查通过，可以放心导出", "All \(report.frames.count) frames look great and ready to export"))
+                    } else {
+                        self.showToast(self.t(
+                            "检查发现：\(report.needsAutoAlignCount) 张可自动对齐，\(report.rejectedCount) 张建议重画，\(report.missingCount) 张未生成",
+                            "Found: \(report.needsAutoAlignCount) auto-alignable, \(report.rejectedCount) need redraw, \(report.missingCount) missing"
+                        ))
+                    }
                     self.isBusy = false
                     self.busyMessage = ""
                 }
@@ -473,7 +567,7 @@ final class WorkspaceStore {
         guard let ws = workspace else { return }
         saveCurrentRecipe()
         isBusy = true
-        busyMessage = t("正在封装原生 apple_desktop:h24 HEIC...", "Packing native apple_desktop:h24 HEIC...")
+        busyMessage = t("正在合成 macOS 原生动态壁纸...", "Building native macOS dynamic wallpaper...")
         errorMessage = nil
 
         Task.detached { [ws] in
@@ -481,11 +575,11 @@ final class WorkspaceStore {
                 let result = try HEICPacker.pack(
                     workspace: ws,
                     autoAlign: autoAlign
-                ) { cur, total, label in
+                ) { cur, total, _ in
                     Task { @MainActor in
                         self.busyMessage = self.t(
-                            "正在编码 [\(cur)/\(total)] \(label)...",
-                            "Encoding [\(cur)/\(total)] \(label)..."
+                            "正在合成第 \(cur) / \(total) 帧...",
+                            "Encoding frame \(cur) of \(total)..."
                         )
                     }
                 }
@@ -493,10 +587,10 @@ final class WorkspaceStore {
                     self.lastPackResult = result
                     let mb = Double(result.fileSizeBytes) / (1024.0 * 1024.0)
                     let filename = URL(fileURLWithPath: result.outputPath).lastPathComponent
-                    self.statusBanner = self.t(
-                        String(format: "已导出 %d 帧动态壁纸 -> %@（%.2f MB）", result.frameCount, filename, mb),
-                        String(format: "Exported %d frames -> %@ (%.2f MB)", result.frameCount, filename, mb)
-                    )
+                    self.showToast(self.t(
+                        String(format: "动态壁纸已导出：%@（%.1f MB）", filename, mb),
+                        String(format: "Exported %@ (%.1f MB)", filename, mb)
+                    ))
                     self.isBusy = false
                     self.busyMessage = ""
                 }
@@ -513,7 +607,7 @@ final class WorkspaceStore {
     func exportCleanRecipe() {
         guard let recipe else { return }
         let panel = NSSavePanel()
-        panel.title = t("导出纯净社区配方（零图片、零密钥）", "Export Clean Shareable Recipe (Zero Images, Zero Keys)")
+        panel.title = t("导出可分享的纯文字配方（不含图片和密钥）", "Export Shareable Recipe (No Images, No API Keys)")
         panel.nameFieldStringValue = "\(ProjectWorkspace.sanitizeFilename(recipe.title, fallback: "recipe")).json"
         panel.allowedContentTypes = [.json]
 
@@ -524,7 +618,7 @@ final class WorkspaceStore {
             var data = try encoder.encode(recipe.exportSanitized())
             data.append(0x0A)
             try data.write(to: url, options: .atomic)
-            statusBanner = t("已导出纯净配方 -> \(url.lastPathComponent)", "Exported shareable recipe -> \(url.lastPathComponent)")
+            showToast(t("已导出分享配方：\(url.lastPathComponent)", "Exported shareable recipe: \(url.lastPathComponent)"))
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } catch {
             errorMessage = error.localizedDescription
@@ -545,11 +639,7 @@ final class WorkspaceStore {
         do {
             try keychainStore.setSecret(secret, for: account)
             refreshCredentialStatuses()
-            statusBanner = t(
-                "已将「\(credentialDisplayName(account))」密钥安全写入 macOS 钥匙串。",
-                "Saved \(credentialDisplayName(account)) key to macOS Login Keychain."
-            )
-            errorMessage = nil
+            showToast(t("已安全保存至本机钥匙串", "Saved securely to macOS Keychain"))
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -559,11 +649,7 @@ final class WorkspaceStore {
         do {
             try keychainStore.deleteSecret(for: account)
             refreshCredentialStatuses()
-            statusBanner = t(
-                "已从钥匙串清除「\(credentialDisplayName(account))」密钥。",
-                "Removed \(credentialDisplayName(account)) key from Keychain."
-            )
-            errorMessage = nil
+            showToast(t("已从本机钥匙串清除密钥", "Removed key from macOS Keychain"))
         } catch {
             errorMessage = error.localizedDescription
         }
