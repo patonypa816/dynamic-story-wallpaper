@@ -235,6 +235,11 @@ final class WorkspaceStore {
         if args.contains("--open-settings") {
             pendingAutoOpenSettings = true
         }
+        if let idx = args.firstIndex(of: "--settings-tab"), idx + 1 < args.count {
+            if let tab = SettingsTab(rawValue: args[idx + 1]) {
+                selectedSettingsTab = tab
+            }
+        }
     }
 
     // MARK: - Recent Projects
@@ -873,6 +878,11 @@ final class WorkspaceStore {
 
     func refreshCredentialStatuses() {
         credentialStatuses = CredentialResolver(store: keychainStore).allStatuses()
+    }
+
+    /// Reads the locally stored Keychain secret for the native Settings password field (never logged or written to disk).
+    func loadKeychainSecretForSettings(for account: CredentialAccount) -> String {
+        (try? keychainStore.getSecret(for: account)) ?? ""
     }
 
     func saveKeychainSecret(_ secret: String, for account: CredentialAccount) {

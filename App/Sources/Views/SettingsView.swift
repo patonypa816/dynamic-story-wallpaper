@@ -7,9 +7,9 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var store: WorkspaceStore
 
-    @State private var geminiKeyInput: String = ""
-    @State private var storytellerKeyInput: String = ""
-    @State private var openaiKeyInput: String = ""
+    @State private var keyInputs: [CredentialAccount: String] = [:]
+    @State private var savedKeys: [CredentialAccount: String] = [:]
+    @State private var revealedAccounts: Set<CredentialAccount> = []
 
     var body: some View {
         TabView(selection: $store.selectedSettingsTab) {
@@ -45,7 +45,21 @@ struct SettingsView: View {
             }
         }
         .onAppear {
+            loadExistingKeysIntoFields()
             store.verifyConfiguredCredentialsIfNeeded()
+        }
+        .onDisappear {
+            revealedAccounts.removeAll()
+        }
+    }
+
+    private func loadExistingKeysIntoFields() {
+        for account in CredentialAccount.allCases {
+            let stored = store.loadKeychainSecretForSettings(for: account)
+            savedKeys[account] = stored
+            if (keyInputs[account] ?? "").isEmpty && !stored.isEmpty {
+                keyInputs[account] = stored
+            }
         }
     }
 
@@ -104,25 +118,22 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
     }
 
-    // MARK: - API Keys Tab (Local macOS Keychain + Live Verification)
+    // MARK: - API Keys Tab (Local macOS Keychain + Eye Toggle + Live Verification)
 
     private var keysTab: some View {
         Form {
             credentialSection(
                 account: .gemini,
-                input: $geminiKeyInput,
                 placeholder: store.t("粘贴你的 Gemini API Key", "Paste your Gemini API Key")
             )
 
             credentialSection(
                 account: .storyteller,
-                input: $storytellerKeyInput,
                 placeholder: store.t("可选，留空默认复用 Gemini / OpenAI Key", "Optional (falls back to Gemini / OpenAI key)")
             )
 
             credentialSection(
                 account: .openai,
-                input: $openaiKeyInput,
                 placeholder: store.t("可选，输入 OpenAI API Key", "Optional OpenAI API Key")
             )
         }
@@ -132,13 +143,21 @@ struct SettingsView: View {
 
     private func credentialSection(
         account: CredentialAccount,
-        input: Binding<String>,
         placeholder: String
     ) -> some View {
         let status = store.credentialStatuses.first(where: { $0.account == account })
         let isConfigured = status?.configured ?? false
         let isVerifying = store.verifyingAccounts.contains(account)
         let verification = store.credentialVerifications[account]
+        let isRevealed = revealedAccounts.contains(account)
+
+        let inputBinding = Binding<String>(
+            get: { keyInputs[account] ?? "" },
+            set: { keyInputs[account] = $0 }
+        )
+        let currentTrimmed = (keyInputs[account] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedTrimmed = (savedKeys[account] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasUnsavedEdit = !currentTrimmed.isEmpty && (currentTrimmed != savedTrimmed)
 
         return Section {
             LabeledContent(store.t("当前状态", "Status")) {
@@ -156,32 +175,84 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 8) {
-                SecureField("", text: input, prompt: Text(placeholder))
-                    .studioFormInputField(width: nil)
+                // Editable password field with classic show/hide eye toggle
+                HStack(spacing: 6) {
+                    Group {
+                        if isRevealed {
+                            TextField("", text: inputBinding, prompt: Text(placeholder))
+                                .font(.system(.body, design: .monospaced))
+                        } else {
+                            SecureField("", text: inputBinding, prompt: Text(placeholder))
+                        }
+                    }
+                    .labelsHidden()
+                    .textFieldStyle(.plain)
+                    .multilineTextAlignment(.leading)
+
+                    if !currentTrimmed.isEmpty {
+                        Button {
+                            if isRevealed {
+                                revealedAccounts.remove(account)
+                            } else {
+                                revealedAccounts.insert(account)
+                            }
+                        } label: {
+                            Image(systemName: isRevealed ? "eye.slash" : "eye")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(isRevealed ? store.t("隐藏密钥", "Hide Key") : store.t("显示密钥", "Show Key"))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(.quaternary.opacity(0.55))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.12), lineWidth: 1)
+                )
 
                 Button(store.t("保存", "Save")) {
-                    store.saveKeychainSecret(input.wrappedValue, for: account)
-                    input.wrappedValue = ""
+                    store.saveKeychainSecret(currentTrimmed, for: account)
+                    savedKeys[account] = currentTrimmed
+                    keyInputs[account] = currentTrimmed
+                    revealedAccounts.remove(account)
                 }
                 .studioPrimaryButton()
                 .controlSize(.small)
-                .disabled(input.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isVerifying)
+                .disabled(!hasUnsavedEdit || isVerifying)
 
-                if isConfigured {
-                    Button(store.t("验证", "Verify")) {
-                        store.verifyCredential(for: account, announceToast: true)
-                    }
-                    .studioSecondaryButton()
-                    .controlSize(.small)
-                    .disabled(isVerifying)
-                }
-
-                Button(store.t("清除", "Clear"), role: .destructive) {
-                    store.deleteKeychainSecret(for: account)
+                Button(store.t("验证", "Verify")) {
+                    store.verifyCredential(for: account, announceToast: true)
                 }
                 .studioSecondaryButton()
                 .controlSize(.small)
-                .disabled(status?.source != .keychain || isVerifying)
+                .disabled(!isConfigured || isVerifying)
+
+                if status?.source == .keychain {
+                    Button(store.t("清除", "Clear"), role: .destructive) {
+                        store.deleteKeychainSecret(for: account)
+                        savedKeys[account] = ""
+                        keyInputs[account] = ""
+                        revealedAccounts.remove(account)
+                    }
+                    .studioPrimaryButton()
+                    .tint(.red)
+                    .controlSize(.small)
+                    .disabled(isVerifying)
+                } else {
+                    Button(store.t("清除", "Clear"), role: .destructive) {
+                        store.deleteKeychainSecret(for: account)
+                    }
+                    .studioSecondaryButton()
+                    .controlSize(.small)
+                    .disabled(true)
+                }
             }
         } header: {
             Text(store.credentialDisplayName(account))
