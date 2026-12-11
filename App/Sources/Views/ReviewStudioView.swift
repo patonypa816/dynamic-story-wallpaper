@@ -20,15 +20,15 @@ struct ReviewStudioView: View {
                 VStack(spacing: 14) {
                     // Top review controls
                     HStack {
-                        Toggle("macOS Safe Area & 16:10 Guides", isOn: $store.showSafeAreaOverlay)
+                        Toggle(store.t("显示 macOS 安全区与 16:10 裁切参考线", "macOS Safe Area & 16:10 Guides"), isOn: $store.showSafeAreaOverlay)
                         Spacer()
-                        Button("Run Alignment QA") {
+                        Button(store.t("运行对齐质检", "Run Alignment QA")) {
                             store.runQA(autoAlign: false)
                         }
                         .disabled(store.isBusy)
 
                         if recipe.mode == .lighting {
-                            Button("QA + Auto-Align") {
+                            Button(store.t("质检并自动微调对齐", "QA + Auto-Align")) {
                                 store.runQA(autoAlign: true)
                             }
                             .disabled(store.isBusy)
@@ -48,7 +48,7 @@ struct ReviewStudioView: View {
                                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                                 .overlay {
                                     if store.showSafeAreaOverlay {
-                                        SafeAreaOverlayView()
+                                        SafeAreaOverlayView(language: store.appLanguage)
                                     }
                                 }
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -57,14 +57,17 @@ struct ReviewStudioView: View {
                                 Image(systemName: "photo.on.rectangle.angled")
                                     .font(.system(size: 40))
                                     .foregroundStyle(.secondary)
-                                Text("No image rendered for '\(activeFrame?.id ?? "-")' yet")
-                                    .foregroundStyle(.secondary)
+                                Text(store.t(
+                                    "关键帧「\(activeFrame?.id ?? "-")」尚未生成或导入画面",
+                                    "No image rendered for '\(activeFrame?.id ?? "-")' yet"
+                                ))
+                                .foregroundStyle(.secondary)
                                 HStack {
                                     if let id = activeFrame?.id {
-                                        Button("Generate Frame") {
+                                        Button(store.t("AI 生成此帧", "Generate Frame")) {
                                             store.generateFrames(targetFrameID: id)
                                         }
-                                        Button("Import Local Image...") {
+                                        Button(store.t("导入本地图片...", "Import Local Image...")) {
                                             store.importFrameImage(for: id)
                                         }
                                     }
@@ -85,6 +88,7 @@ struct ReviewStudioView: View {
                                     .frame(width: 24)
                             }
                             .buttonStyle(.borderedProminent)
+                            .help(store.t("6 秒快进预览 24 小时节奏", "Play 24h cycle in 6 seconds"))
 
                             let tod = TimeOfDay(minutesSinceMidnight: Int(store.currentMinute.rounded()))
                             Text(tod.formatted)
@@ -138,10 +142,10 @@ struct ReviewStudioView: View {
                 if let frame = activeFrame,
                    let frameIdx = recipe.keyframes.firstIndex(where: { $0.id == frame.id }) {
                     Form {
-                        Section("Selected Frame: \(frame.id) (\(frame.time.formatted))") {
+                        Section(store.t("当前选中帧：\(frame.id)（\(frame.time.formatted)）", "Selected Frame: \(frame.id) (\(frame.time.formatted))")) {
                             if let qa = store.qaReport?.frames.first(where: { $0.frameID == frame.id }) {
-                                LabeledContent("QA Status") {
-                                    Text(qa.status.rawValue)
+                                LabeledContent(store.t("质检状态", "QA Status")) {
+                                    Text(store.qaStatusLabel(qa.status))
                                         .font(.caption.bold())
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 2)
@@ -152,39 +156,42 @@ struct ReviewStudioView: View {
                                     .foregroundStyle(.secondary)
                             }
 
-                            Picker("Reference Strategy", selection: Binding(
+                            Picker(store.t("参考图策略", "Reference Strategy"), selection: Binding(
                                 get: { store.recipe?.keyframes[frameIdx].reference ?? .anchor },
                                 set: { store.recipe?.keyframes[frameIdx].reference = $0 }
                             )) {
-                                Text("Anchor Only").tag(ReferenceStrategy.anchor)
-                                Text("Anchor + Previous").tag(ReferenceStrategy.anchorAndPrevious)
+                                Text(store.t("仅参考母图（防漂移）", "Anchor Only")).tag(ReferenceStrategy.anchor)
+                                Text(store.t("母图 + 上一帧（连贯剧情）", "Anchor + Previous")).tag(ReferenceStrategy.anchorAndPrevious)
                             }
 
-                            TextField("Prompt Override (Optional)", text: Binding(
+                            TextField(store.t("单帧提示词覆盖（留空则自动拼接）", "Prompt Override (Optional)"), text: Binding(
                                 get: { store.recipe?.keyframes[frameIdx].promptOverride ?? "" },
                                 set: { store.recipe?.keyframes[frameIdx].promptOverride = $0.isEmpty ? nil : $0 }
                             ), axis: .vertical)
                             .lineLimit(3...6)
 
                             HStack {
-                                Button("Regenerate Frame") {
+                                Button(store.t("单帧重绘", "Regenerate Frame")) {
                                     store.generateFrames(targetFrameID: frame.id)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(store.isBusy)
 
-                                Button("Replace with File...") {
+                                Button(store.t("替换为本地图...", "Replace with File...")) {
                                     store.importFrameImage(for: frame.id)
                                 }
                             }
                         }
 
-                        Section("Rework History (`history/\(frame.id)/`)") {
+                        Section(store.t("返工历史版本（history/\(frame.id)/）", "Rework History (`history/\(frame.id)/`)")) {
                             let versions = store.historyByFrame[frame.id] ?? []
                             if versions.isEmpty {
-                                Text("No archived versions yet. Overwriting or regenerating a frame automatically archives the previous version here.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                Text(store.t(
+                                    "暂无历史版本。每次重绘或替换图片时，旧图会自动归档到这里方便对比回退。",
+                                    "No archived versions yet. Overwriting or regenerating a frame automatically archives the previous version here."
+                                ))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             } else {
                                 ForEach(versions) { version in
                                     HStack {
@@ -201,7 +208,7 @@ struct ReviewStudioView: View {
                                                 .lineLimit(1)
                                         }
                                         Spacer()
-                                        Button("Restore") {
+                                        Button(store.t("回退此版", "Restore")) {
                                             store.restoreHistoryVersion(version, for: frame.id)
                                         }
                                         .controlSize(.small)
@@ -211,7 +218,7 @@ struct ReviewStudioView: View {
                         }
                     }
                     .formStyle(.grouped)
-                    .frame(minWidth: 300, idealWidth: 330, maxWidth: 380)
+                    .frame(minWidth: 300, idealWidth: 340, maxWidth: 390)
                 }
             }
         }
@@ -229,6 +236,8 @@ struct ReviewStudioView: View {
 
 /// Native SwiftUI overlay replicating macOS menu bar / notch, Dock, desktop icons, and 16:10 crop margins.
 struct SafeAreaOverlayView: View {
+    let language: AppLanguage
+
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
@@ -241,40 +250,51 @@ struct SafeAreaOverlayView: View {
             let cropInset = w * 0.05
 
             ZStack(alignment: .topLeading) {
-                // Top Menu Bar
                 Rectangle()
                     .fill(Color.red.opacity(0.22))
                     .frame(width: w, height: menuH)
 
-                // Centered MacBook Notch
                 Rectangle()
                     .fill(Color.red.opacity(0.42))
                     .frame(width: notchW, height: notchH)
                     .offset(x: (w - notchW) / 2.0, y: 0)
 
-                // Bottom Dock
                 Rectangle()
                     .fill(Color.orange.opacity(0.22))
                     .frame(width: w, height: dockH)
                     .offset(x: 0, y: h - dockH)
 
-                // Right Desktop Icons Zone
                 Rectangle()
                     .fill(Color.cyan.opacity(0.14))
                     .frame(width: iconW, height: max(0, h - menuH - dockH))
                     .offset(x: w - iconW, y: menuH)
 
-                // 16:10 MacBook Built-in Display Crop Guides
                 Rectangle()
                     .stroke(Color.green.opacity(0.85), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
                     .frame(width: max(0, w - cropInset * 2), height: h)
                     .offset(x: cropInset, y: 0)
 
-                // Core Subject Safe Area Box
                 Rectangle()
                     .stroke(Color.white.opacity(0.65), lineWidth: 1)
                     .frame(width: max(0, w - cropInset - max(cropInset, iconW)), height: max(0, h - menuH - dockH))
                     .offset(x: cropInset, y: menuH)
+
+                // Subtle corner legend badges
+                Text(language.t("顶部菜单栏 / 刘海区", "Menu Bar / Notch"))
+                    .font(.caption2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
+                    .foregroundStyle(.white)
+                    .offset(x: cropInset + 8, y: menuH + 6)
+
+                Text(language.t("底部 Dock 安全留白", "Dock Safe Margin"))
+                    .font(.caption2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
+                    .foregroundStyle(.white)
+                    .offset(x: cropInset + 8, y: h - dockH - 26)
             }
         }
         .allowsHitTesting(false)
