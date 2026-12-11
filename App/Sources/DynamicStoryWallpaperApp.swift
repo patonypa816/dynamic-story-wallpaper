@@ -29,6 +29,30 @@ struct DynamicStoryWallpaperApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command])
 
+                Menu(store.t("打开最近使用", "Open Recent")) {
+                    if store.recentProjects.isEmpty {
+                        Text(store.t("暂无最近项目", "No Recent Projects"))
+                    } else {
+                        ForEach(store.recentProjects) { item in
+                            Button(item.title) {
+                                store.openProject(at: URL(fileURLWithPath: item.path))
+                            }
+                        }
+                        Divider()
+                        Button(store.t("清除菜单", "Clear Menu")) {
+                            store.clearRecentProjects()
+                        }
+                    }
+                }
+
+                Button(store.t("返回项目主页", "Back to Projects Home")) {
+                    store.requestReturnHome()
+                }
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+                .disabled(store.workspace == nil)
+
+                Divider()
+
                 Button(store.t("从磁盘重新加载", "Reload from Disk")) {
                     store.reloadFromDisk(forceRecipeReload: true)
                     store.showToast(store.t("已同步文件夹最新内容", "Synced latest folder contents"))

@@ -23,16 +23,35 @@ struct ContentView: View {
         Group {
             if store.workspace != nil && store.recipe != nil {
                 singleCanvasStudio
+                    .transition(.opacity)
             } else {
                 welcomeView
+                    .navigationTitle(store.t("动态叙事壁纸", "Dynamic Story Wallpaper"))
+                    .navigationSubtitle("")
+                    .transition(.opacity)
             }
         }
+        .animation(.snappy(duration: 0.22), value: store.workspace == nil)
         .overlay(alignment: .bottom) {
             floatingToastOverlay
         }
         .sheet(isPresented: $store.showExportSheet) {
             ExportSheetView(store: store)
                 .frame(width: 560, height: 620)
+        }
+        .alert(
+            store.t("正在后台绘制壁纸", "AI Drawing in Progress"),
+            isPresented: $store.showConfirmLeaveWhileGenerating
+        ) {
+            Button(store.t("继续绘制", "Keep Drawing"), role: .cancel) {}
+            Button(store.t("停止并返回主页", "Stop & Go Home"), role: .destructive) {
+                store.returnToHome(forceStopGeneration: true)
+            }
+        } message: {
+            Text(store.t(
+                "已画好的画面会自动保留在项目文件夹中；返回主页会中止尚未完成的绘制任务。",
+                "Already completed frames are safely saved in the project folder. Returning home will cancel remaining frames."
+            ))
         }
         .onAppear {
             if store.pendingAutoOpenSettings {
@@ -87,6 +106,16 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var studioToolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Button {
+                store.requestReturnHome()
+            } label: {
+                Label(store.t("项目", "Projects"), systemImage: "chevron.backward")
+                    .labelStyle(.titleAndIcon)
+            }
+            .help(store.t("返回项目主页（⇧⌘H）", "Back to Projects (⇧⌘H)"))
+        }
+
         ToolbarItemGroup(placement: .primaryAction) {
             Button {
                 store.reloadFromDisk(forceRecipeReload: true)

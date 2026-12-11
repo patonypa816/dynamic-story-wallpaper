@@ -110,6 +110,7 @@ final class WorkspaceStore {
     var selectedSettingsTab: SettingsTab = .general
     var showInspector: Bool = true
     var showExportSheet: Bool = false
+    var showConfirmLeaveWhileGenerating: Bool = false
     var hasUnsavedChanges: Bool = false
     var pendingAutoOpenSettings: Bool = false
 
@@ -382,14 +383,52 @@ final class WorkspaceStore {
         )
         var list = recentProjects.filter { $0.path != entry.path }
         list.insert(entry, at: 0)
-        if list.count > 6 {
-            list = Array(list.prefix(6))
+        if list.count > 8 {
+            list = Array(list.prefix(8))
         }
         recentProjects = list
         if let data = try? JSONEncoder().encode(list) {
             UserDefaults.standard.set(data, forKey: Self.recentProjectsKey)
         }
         refreshRecentProjectThumbnails()
+    }
+
+    func requestReturnHome() {
+        guard workspace != nil else { return }
+        if isGeneratingFrames {
+            showConfirmLeaveWhileGenerating = true
+        } else {
+            returnToHome(forceStopGeneration: false)
+        }
+    }
+
+    func returnToHome(forceStopGeneration: Bool = false) {
+        if forceStopGeneration {
+            cancelGeneration()
+        }
+        stopTimelinePlayback()
+        autoSaveTask?.cancel()
+        if let ws = workspace, let currentRecipe = recipe {
+            saveCurrentRecipe(silent: true)
+            let normalizedPath = ws.rootURL.standardizedFileURL.path
+            recentProjectThumbnails.removeValue(forKey: normalizedPath)
+            recordRecentProject(workspace: ws, recipe: currentRecipe)
+        }
+        workspace = nil
+        recipe = nil
+        selectedFrameID = nil
+        hasUnsavedChanges = false
+        showExportSheet = false
+        showConfirmLeaveWhileGenerating = false
+        qaReport = nil
+        validationReport = nil
+        lastPackResult = nil
+        frameImages = [:]
+        frameThumbnails = [:]
+        frameDimensions = [:]
+        historyByFrame = [:]
+        historyThumbnails = [:]
+        errorMessage = nil
     }
 
     func clearRecentProjects() {
