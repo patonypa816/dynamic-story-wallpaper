@@ -1,0 +1,35 @@
+name: DynamicStoryWallpaper
+options:
+  bundleIdPrefix: io.github.dynamic-story-wallpaper
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+
+packages:
+  DynamicStoryCore:
+    path: ..
+
+targets:
+  DynamicStoryWallpaper:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+    entitlements:
+      path: DynamicStoryWallpaper.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+    dependencies:
+      - package: DynamicStoryCore
+        product: DynamicStoryCore
+    settings:
+      base:
+        PRODUCT_NAME: "Dynamic Story Wallpaper"
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.dynamic-story-wallpaper.app
+        SWIFT_VERSION: "6.0"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "Dynamic Story Wallpaper"
+        INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.graphics-design"
+        INFOPLIST_KEY_NSHumanReadableCopyright: "MIT License"
+        COMBINE_HIDPI_IMAGES: YES
