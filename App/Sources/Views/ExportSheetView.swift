@@ -10,6 +10,19 @@ struct ExportSheetView: View {
         NavigationStack {
             if let recipe = store.recipe {
                 Form {
+                    if store.isBusy {
+                        Section {
+                            HStack(spacing: 12) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(store.busyMessage.isEmpty ? store.t("正在合成动态壁纸...", "Building wallpaper...") : store.busyMessage)
+                                    .font(.callout.weight(.medium))
+                                Spacer()
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
                     Section {
                         LabeledContent(store.t("壁纸名称", "Wallpaper"), value: recipe.title)
                         LabeledContent(store.t("变化方式", "Style"), value: store.modeLabel(recipe.mode))
@@ -47,6 +60,7 @@ struct ExportSheetView: View {
                             }
                             LabeledContent(store.t("清晰度与大小", "Resolution & Size")) {
                                 Text(String(format: "%d × %d · %.1f MB", result.width, result.height, Double(result.fileSizeBytes) / (1024.0 * 1024.0)))
+                                    .monospacedDigit()
                             }
                             LabeledContent(store.t("动态驱动协议", "Dynamic Driver")) {
                                 if result.inspection.solar != nil {
@@ -58,13 +72,23 @@ struct ExportSheetView: View {
                                 }
                             }
 
-                            Button {
-                                store.revealInFinder(path: result.outputPath)
-                            } label: {
-                                Label(store.t("在访达中查看成品", "Reveal in Finder"), systemImage: "magnifyingglass")
-                                    .frame(maxWidth: .infinity)
+                            HStack(spacing: 10) {
+                                Button {
+                                    store.revealInFinder(path: result.outputPath)
+                                } label: {
+                                    Label(store.t("在访达中查看", "Reveal in Finder"), systemImage: "magnifyingglass")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .studioPrimaryButton()
+
+                                Button {
+                                    store.openSystemWallpaperSettings()
+                                } label: {
+                                    Label(store.t("打开墙纸设置", "Wallpaper Settings"), systemImage: "display")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .studioSecondaryButton()
                             }
-                            .studioPrimaryButton()
                         } header: {
                             Text(store.t("导出成功", "Export Complete"))
                         }
@@ -72,7 +96,7 @@ struct ExportSheetView: View {
                         Section {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(store.t("1. 建议将导出的 .heic 移至固定文件夹（如「图片」目录），避免以后清理临时文件导致壁纸失效。", "1. Move the .heic to a permanent folder (such as Pictures) so macOS won't lose track of it."))
-                                Text(store.t("2. 打开「系统设置 → 墙纸」，点击「添加照片 / 从访达选取」。", "2. Open System Settings -> Wallpaper -> Add Photo."))
+                                Text(store.t("2. 点击上方「打开墙纸设置」，选择「添加照片 / 从访达选取」。", "2. Click 'Wallpaper Settings' above, then choose Add Photo."))
                                 Text(store.t("3. 选中该文件并确认显示模式为「动态」即可生效。", "3. Select the .heic file and keep it set to Dynamic."))
                             }
                             .font(.caption)

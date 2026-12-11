@@ -7,8 +7,9 @@ struct DynamicStoryWallpaperApp: App {
     var body: some Scene {
         WindowGroup(store.t("动态叙事壁纸", "Dynamic Story Wallpaper")) {
             ContentView(store: store)
-                .frame(minWidth: 920, minHeight: 620)
+                .frame(minWidth: 960, minHeight: 640)
         }
+        .defaultSize(width: 1240, height: 780)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button(store.t("新建光影渐变壁纸...", "New Lighting Wallpaper...")) {
@@ -28,25 +29,85 @@ struct DynamicStoryWallpaperApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command])
 
+                Button(store.t("从磁盘重新加载", "Reload from Disk")) {
+                    store.reloadFromDisk()
+                    store.showToast(store.t("已同步文件夹最新内容", "Synced latest folder contents"))
+                }
+                .keyboardShortcut("r", modifiers: [.command])
+                .disabled(store.workspace == nil)
+
                 Button(store.t("保存修改", "Save Changes")) {
                     store.saveCurrentRecipe()
                 }
                 .keyboardShortcut("s", modifiers: [.command])
                 .disabled(store.workspace == nil)
 
+                Button(store.t("在访达中显示项目文件夹", "Reveal Project Folder in Finder")) {
+                    if let ws = store.workspace {
+                        store.revealInFinder(path: ws.rootURL.path)
+                    }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(store.workspace == nil)
+
                 Divider()
 
-                Button(store.t("导出动态壁纸...", "Export Wallpaper...")) {
+                Button(store.t("导出动态壁纸...", "Export Dynamic Wallpaper...")) {
                     store.showExportSheet = true
                 }
                 .keyboardShortcut("e", modifiers: [.command])
                 .disabled(store.workspace == nil)
             }
+
+            CommandMenu(store.t("预览", "Preview")) {
+                Button(store.isPlayingTimeline ? store.t("暂停全天预览", "Pause Day Preview") : store.t("播放全天预览", "Play Day Preview")) {
+                    store.toggleTimelinePlayback()
+                }
+                .keyboardShortcut("p", modifiers: [.command, .option])
+                .disabled(store.workspace == nil)
+
+                Button(store.t("上一幕", "Previous Moment")) {
+                    store.stepKeyframe(delta: -1)
+                }
+                .keyboardShortcut("[", modifiers: [.command])
+                .disabled(store.workspace == nil)
+
+                Button(store.t("下一幕", "Next Moment")) {
+                    store.stepKeyframe(delta: 1)
+                }
+                .keyboardShortcut("]", modifiers: [.command])
+                .disabled(store.workspace == nil)
+
+                Divider()
+
+                Toggle(store.t("显示桌面安全区", "Show Desktop Safe Area"), isOn: $store.showSafeAreaOverlay)
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                    .disabled(store.workspace == nil)
+
+                Toggle(store.t("显示右侧详情栏", "Show Inspector"), isOn: $store.showInspector)
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    .disabled(store.workspace == nil)
+
+                if store.recipe?.mode == .lighting {
+                    Divider()
+
+                    Button(store.t("检查画面对齐", "Check Alignment")) {
+                        store.runQA(autoAlign: false)
+                    }
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+                    .disabled(store.isBusy)
+
+                    Button(store.t("自动校准微小偏移", "Auto-Align Frames")) {
+                        store.runQA(autoAlign: true)
+                    }
+                    .keyboardShortcut("k", modifiers: [.command, .option])
+                    .disabled(store.isBusy)
+                }
+            }
         }
 
         Settings {
-            SettingsSheetView(store: store)
-                .frame(width: 560, height: 460)
+            SettingsView(store: store)
         }
     }
 }

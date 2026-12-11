@@ -1,8 +1,14 @@
 import DynamicStoryCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Bindable var store: WorkspaceStore
+    @Environment(\.openSettings) private var openSettings
+
+    @State private var isCanvasDropTargeted: Bool = false
+    @State private var targetedSidebarFrameID: String?
+    @State private var isWelcomeDropTargeted: Bool = false
 
     private var activeFrame: KeyframeSpec? {
         guard let recipe = store.recipe else { return nil }
@@ -24,13 +30,17 @@ struct ContentView: View {
         .overlay(alignment: .bottom) {
             floatingToastOverlay
         }
-        .sheet(isPresented: $store.showSettingsSheet) {
-            SettingsSheetView(store: store)
-                .frame(width: 560, height: 460)
-        }
         .sheet(isPresented: $store.showExportSheet) {
             ExportSheetView(store: store)
-                .frame(width: 540, height: 520)
+                .frame(width: 560, height: 540)
+        }
+        .onAppear {
+            if store.pendingAutoOpenSettings {
+                store.pendingAutoOpenSettings = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    openSettings()
+                }
+            }
         }
     }
 
@@ -39,7 +49,7 @@ struct ContentView: View {
     private var singleCanvasStudio: some View {
         NavigationSplitView {
             keyframeSidebar
-                .navigationSplitViewColumnWidth(min: 210, ideal: 236, max: 280)
+                .navigationSplitViewColumnWidth(min: 220, ideal: 244, max: 288)
         } detail: {
             stageCanvasView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -47,12 +57,12 @@ struct ContentView: View {
                 .navigationSubtitle(studioSubtitle)
                 .inspector(isPresented: $store.showInspector) {
                     InspectorPanelView(store: store, activeFrame: activeFrame)
-                        .inspectorColumnWidth(min: 290, ideal: 330, max: 390)
+                        .inspectorColumnWidth(min: 300, ideal: 336, max: 400)
                 }
                 .overlay {
-                    if store.isBusy {
+                    if store.isBusy && !store.showExportSheet {
                         ZStack {
-                            Color.black.opacity(0.25)
+                            Color.black.opacity(0.24)
                                 .ignoresSafeArea()
                             VStack(spacing: 12) {
                                 ProgressView()
@@ -68,48 +78,63 @@ struct ContentView: View {
                 }
         }
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    store.reloadFromDisk()
-                    store.showToast(store.t("已同步文件夹最新内容", "Synced latest folder contents"))
-                } label: {
-                    Label(store.t("刷新", "Reload"), systemImage: "arrow.clockwise")
-                }
-                .help(store.t("重新读取项目文件夹（同步外部 AI 助手的改动）", "Reload project folder"))
+            studioToolbarContent
+        }
+    }
 
-                Button {
-                    store.promptOpenProject()
-                } label: {
-                    Label(store.t("打开", "Open"), systemImage: "folder")
-                }
-                .help(store.t("打开其他壁纸项目", "Open another project"))
-
-                languageMenu
-
-                Button {
-                    store.showSettingsSheet = true
-                } label: {
-                    Label(store.t("设置", "Settings"), systemImage: "gearshape")
-                }
-                .help(store.t("配置 API 密钥与界面语言", "API Keys & Language"))
-
-                Button {
-                    store.showExportSheet = true
-                } label: {
-                    Label(store.t("导出壁纸", "Export"), systemImage: "square.and.arrow.up")
-                }
-                .studioPrimaryButton()
-                .help(store.t("合成 macOS 原生动态壁纸 (.heic)", "Export native macOS dynamic wallpaper"))
-
-                Button {
-                    withAnimation(.snappy) {
-                        store.showInspector.toggle()
-                    }
-                } label: {
-                    Label(store.t("详情栏", "Inspector"), systemImage: "sidebar.trailing")
-                }
-                .help(store.t("显示或收起右侧编辑栏", "Toggle Inspector"))
+    @ToolbarContentBuilder
+    private var studioToolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                store.reloadFromDisk()
+                store.showToast(store.t("已同步文件夹最新内容", "Synced latest folder contents"))
+            } label: {
+                Label(store.t("刷新", "Reload"), systemImage: "arrow.clockwise")
             }
+            .help(store.t("重新读取项目文件夹（同步外部 AI 助手的改动，⌘R）", "Reload project folder (⌘R)"))
+
+            Button {
+                store.promptOpenProject()
+            } label: {
+                Label(store.t("打开", "Open"), systemImage: "folder")
+            }
+            .help(store.t("打开其他壁纸项目（⌘O）", "Open another project (⌘O)"))
+        }
+
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                store.showExportSheet = true
+            } label: {
+                Label(store.t("导出壁纸", "Export"), systemImage: "square.and.arrow.up")
+            }
+            .studioPrimaryButton()
+            .help(store.t("合成 macOS 原生动态壁纸 (.heic)（⌘E）", "Export native macOS dynamic wallpaper (⌘E)"))
+        }
+
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                openSettings()
+            } label: {
+                Label(store.t("偏好设置", "Settings"), systemImage: "gearshape")
+            }
+            .help(store.t("打开偏好设置（语言与 API 密钥，⌘,）", "Settings — Language & API Keys (⌘,)"))
+
+            Button {
+                withAnimation(.snappy) {
+                    store.showInspector.toggle()
+                }
+            } label: {
+                Label(store.t("详情栏", "Inspector"), systemImage: "sidebar.trailing")
+            }
+            .help(store.t("显示或收起右侧编辑栏（⌥⌘I）", "Toggle Inspector (⌥⌘I)"))
         }
     }
 
@@ -125,99 +150,134 @@ struct ContentView: View {
     private var keyframeSidebar: some View {
         let frames = store.sortedKeyframes
         let driver = store.recipe?.schedule.effectiveDriver ?? .time
+        let lightCoverID = closestFrameID(to: store.recipe?.schedule.lightAppearanceFrame, in: frames)
+        let darkCoverID = closestFrameID(to: store.recipe?.schedule.darkAppearanceFrame, in: frames)
 
         return List(selection: $store.selectedFrameID) {
             Section {
                 ForEach(Array(frames.enumerated()), id: \.element.id) { idx, kf in
-                    sidebarFrameRow(index: idx + 1, kf: kf, driver: driver)
-                        .tag(kf.id)
-                        .onTapGesture {
-                            store.selectFrame(kf)
+                    sidebarFrameRow(
+                        index: idx + 1,
+                        kf: kf,
+                        driver: driver,
+                        isLightCover: kf.id == lightCoverID,
+                        isDarkCover: kf.id == darkCoverID,
+                        isDropTargeted: targetedSidebarFrameID == kf.id
+                    )
+                    .tag(kf.id)
+                    .onTapGesture {
+                        store.selectFrame(kf)
+                    }
+                    .onDrop(of: [.fileURL], isTargeted: Binding(
+                        get: { targetedSidebarFrameID == kf.id },
+                        set: { targeted in
+                            if targeted {
+                                targetedSidebarFrameID = kf.id
+                            } else if targetedSidebarFrameID == kf.id {
+                                targetedSidebarFrameID = nil
+                            }
                         }
-                        .contextMenu {
-                            Button(store.t("重画这一张", "Redraw This Frame")) {
-                                store.generateFrames(targetFrameID: kf.id)
-                            }
-                            Button(store.t("替换为本地照片...", "Replace with Photo...")) {
-                                store.importFrameImage(for: kf.id)
-                            }
-                            Divider()
-                            Button(store.t("删除这一幕", "Delete Moment"), role: .destructive) {
-                                store.deleteKeyframe(id: kf.id)
-                            }
-                            .disabled(frames.count <= 2)
+                    )) { providers in
+                        handleImageDrop(providers: providers, for: kf.id)
+                    }
+                    .contextMenu {
+                        Button(store.t("重画这一张", "Redraw This Frame")) {
+                            store.generateFrames(targetFrameID: kf.id)
                         }
+                        Button(store.t("替换为本地照片...", "Replace with Photo...")) {
+                            store.importFrameImage(for: kf.id)
+                        }
+                        Divider()
+                        Button(store.t("删除这一幕", "Delete Moment"), role: .destructive) {
+                            store.deleteKeyframe(id: kf.id)
+                        }
+                        .disabled(frames.count <= 2)
+                    }
                 }
             } header: {
                 Text(store.t("全天画面（\(frames.count) 幕）", "Moments (\(frames.count))"))
             }
         }
         .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
+        .onChange(of: store.selectedFrameID) { _, newID in
+            store.handleSidebarSelectionChange(newID)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button {
-                        store.addKeyframe()
-                    } label: {
-                        Label(store.t("添加一幕", "Add"), systemImage: "plus")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .studioSecondaryButton()
-                    .controlSize(.small)
+                Divider()
 
-                    if let ws = store.workspace {
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
                         Button {
-                            store.revealInFinder(path: ws.rootURL.path)
+                            store.addKeyframe()
                         } label: {
-                            Image(systemName: "folder")
+                            Label(store.t("添加一幕", "Add"), systemImage: "plus")
+                                .frame(maxWidth: .infinity)
                         }
-                        .studioSecondaryButton()
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .help(store.t("在访达中打开项目文件夹", "Reveal Project Folder"))
-                    }
-                }
 
-                if store.missingFrameCount > 0 {
-                    let hasAnchor = store.frameImages[frames.first?.id ?? ""] != nil || store.recipe?.references?.anchorImage != nil
-                    Button {
-                        store.generateFrames(anchorOnly: !hasAnchor)
-                    } label: {
-                        Label(
-                            hasAnchor
-                                ? store.t("生成剩余 \(store.missingFrameCount) 张画面", "Generate \(store.missingFrameCount) Remaining")
-                                : store.t("第 1 步：试画第一张底图", "Step 1: Draw Anchor First"),
-                            systemImage: "sparkles"
-                        )
-                        .frame(maxWidth: .infinity)
+                        if let ws = store.workspace {
+                            Button {
+                                store.revealInFinder(path: ws.rootURL.path)
+                            } label: {
+                                Image(systemName: "folder")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help(store.t("在访达中打开项目文件夹（⇧⌘R）", "Reveal Project Folder (⇧⌘R)"))
+                        }
                     }
-                    .studioPrimaryButton()
-                    .controlSize(.small)
-                    .disabled(store.isBusy)
-                } else {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                        Text(store.t("全部画面已就绪", "All moments ready"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
+
+                    if store.missingFrameCount > 0 {
+                        let hasAnchor = store.frameImages[frames.first?.id ?? ""] != nil || store.recipe?.references?.anchorImage != nil
+                        Button {
+                            store.generateFrames(anchorOnly: !hasAnchor)
+                        } label: {
+                            Label(
+                                hasAnchor
+                                    ? store.t("生成剩余 \(store.missingFrameCount) 张画面", "Generate \(store.missingFrameCount) Remaining")
+                                    : store.t("第 1 步：试画第一张底图", "Step 1: Draw Anchor First"),
+                                systemImage: "sparkles"
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                        .studioPrimaryButton()
+                        .controlSize(.small)
+                        .disabled(store.isBusy)
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text(store.t("全部 \(frames.count) 幕已就绪", "All \(frames.count) moments ready"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 2)
                     }
-                    .padding(.horizontal, 4)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             }
-            .padding(12)
-            .studioGlassSurface(cornerRadius: 14)
-            .padding(10)
+            .background(.bar)
         }
     }
 
-    private func sidebarFrameRow(index: Int, kf: KeyframeSpec, driver: ScheduleDriver) -> some View {
+    private func sidebarFrameRow(
+        index: Int,
+        kf: KeyframeSpec,
+        driver: ScheduleDriver,
+        isLightCover: Bool,
+        isDarkCover: Bool,
+        isDropTargeted: Bool
+    ) -> some View {
         let qaStatus = store.qaReport?.frames.first(where: { $0.frameID == kf.id })?.status
         let hasImg = store.frameImages[kf.id] != nil
 
         return HStack(spacing: 10) {
             ZStack(alignment: .topTrailing) {
-                if let thumb = store.frameImages[kf.id] {
+                if let thumb = store.frameThumbnails[kf.id] ?? store.frameImages[kf.id] {
                     Image(nsImage: thumb)
                         .resizable()
                         .aspectRatio(16.0 / 9.0, contentMode: .fill)
@@ -237,10 +297,14 @@ struct ContentView: View {
                 Circle()
                     .fill(statusColor(qaStatus, hasImage: hasImg))
                     .frame(width: 8, height: 8)
-                    .overlay(Circle().stroke(.black.opacity(0.4), lineWidth: 0.8))
+                    .overlay(Circle().stroke(.black.opacity(0.45), lineWidth: 0.8))
                     .padding(4)
             }
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isDropTargeted ? Color.accentColor : Color.primary.opacity(0.10), lineWidth: isDropTargeted ? 2 : 0.75)
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
@@ -248,7 +312,7 @@ struct ContentView: View {
                         let phase = kf.effectiveSolarPhase
                         Image(systemName: store.solarPhaseIcon(phase))
                             .font(.caption2)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(solarPhaseColor(phase))
                         Text(store.solarPhaseLabel(phase))
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
@@ -260,141 +324,312 @@ struct ContentView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+
+                    Spacer(minLength: 2)
+
+                    if isLightCover {
+                        Image(systemName: "sun.max.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.orange.opacity(0.85))
+                            .help(store.t("浅色模式静态封面", "Light Appearance Static Cover"))
+                    }
+                    if isDarkCover {
+                        Image(systemName: "moon.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.indigo.opacity(0.9))
+                            .help(store.t("深色模式静态封面", "Dark Appearance Static Cover"))
+                    }
                 }
                 Text(kf.light.isEmpty ? kf.action : kf.light)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            Spacer(minLength: 0)
         }
         .padding(.vertical, 3)
     }
 
-    // MARK: - Center: Main 16:9 Stage & Floating Timeline
+    // MARK: - Center: Unobstructed 16:9 Darkroom Stage & Live Timeline Deck
 
     private var stageCanvasView: some View {
         let recipe = store.recipe!
         let driver = recipe.schedule.effectiveDriver
+        let sample = store.currentCanvasSample
 
-        return VStack(spacing: 14) {
-            // Main darkroom viewport
+        return VStack(spacing: 12) {
+            // Unobstructed Stage Header Bar (never overlaps the wallpaper's Menu Bar / Notch area!)
+            HStack(spacing: 10) {
+                stageContextBadge(recipe: recipe, sample: sample)
+
+                Spacer(minLength: 8)
+
+                Toggle(isOn: $store.showSafeAreaOverlay) {
+                    Label(store.t("桌面安全区", "Safe Area"), systemImage: "viewfinder")
+                        .font(.callout)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .help(store.t("显示/隐藏菜单栏、刘海、程序坞与 16:10 裁切参考线（⇧⌘G）", "Toggle desktop safe area guides (⇧⌘G)"))
+
+                if recipe.mode == .lighting {
+                    Divider()
+                        .frame(height: 14)
+
+                    Button {
+                        store.runQA(autoAlign: false)
+                    } label: {
+                        Label(store.t("对齐检查", "Check"), systemImage: "checkmark.shield")
+                            .font(.callout)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isBusy)
+                    .help(store.t("检测各帧与底图的像素偏移（⇧⌘K）", "Check frame alignment against anchor (⇧⌘K)"))
+
+                    Button {
+                        store.runQA(autoAlign: true)
+                    } label: {
+                        Label(store.t("自动校准", "Auto-Align"), systemImage: "wand.and.stars")
+                            .font(.callout)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isBusy)
+                    .help(store.t("自动修正 6 像素以内的微小偏移（⌥⌘K）", "Automatically align minor shifts (⌥⌘K)"))
+                }
+            }
+            .padding(.horizontal, 4)
+
+            // Pure Unobstructed 16:9 Darkroom Viewport
             ZStack {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color.black.opacity(0.86))
+                    .fill(Color(red: 0.08, green: 0.08, blue: 0.095))
                     .overlay(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(.white.opacity(0.08), lineWidth: 1)
+                            .strokeBorder(
+                                isCanvasDropTargeted ? Color.accentColor : Color.white.opacity(0.08),
+                                lineWidth: isCanvasDropTargeted ? 2.5 : 1
+                            )
                     )
 
-                if let frame = activeFrame, let nsImg = store.frameImages[frame.id] {
-                    Image(nsImage: nsImg)
-                        .resizable()
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                liveStageArtwork(recipe: recipe, sample: sample)
+
+                if isCanvasDropTargeted {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.14))
                         .overlay {
-                            if store.showSafeAreaOverlay {
-                                SafeAreaOverlayView(language: store.appLanguage)
-                            }
+                            Label(
+                                store.t("松开以替换当前这一幕的画面", "Drop to Replace Current Moment Image"),
+                                systemImage: "photo.badge.arrow.down"
+                            )
+                            .font(.headline)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .studioGlassCapsule()
                         }
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .padding(12)
-                } else {
-                    emptyFrameOnboarding(for: activeFrame, isFirstFrame: activeFrame?.id == recipe.keyframes.first?.id)
-                }
-
-                // Floating top HUD (compact & wraps gracefully)
-                VStack {
-                    HStack(spacing: 10) {
-                        Toggle(isOn: $store.showSafeAreaOverlay) {
-                            Label(store.t("桌面安全区", "Safe Area"), systemImage: "viewfinder")
-                                .font(.callout.weight(.medium))
-                        }
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-
-                        if recipe.mode == .lighting {
-                            Divider()
-                                .frame(height: 16)
-
-                            Button {
-                                store.runQA(autoAlign: false)
-                            } label: {
-                                Label(store.t("对齐检查", "Check Alignment"), systemImage: "checkmark.shield")
-                                    .font(.callout)
-                            }
-                            .studioSecondaryButton()
-                            .controlSize(.small)
-                            .disabled(store.isBusy)
-
-                            Button {
-                                store.runQA(autoAlign: true)
-                            } label: {
-                                Label(store.t("自动校准", "Auto-Align"), systemImage: "wand.and.stars")
-                                    .font(.callout)
-                            }
-                            .studioSecondaryButton()
-                            .controlSize(.small)
-                            .disabled(store.isBusy)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .studioGlassCapsule()
-                    .shadow(color: .black.opacity(0.24), radius: 14, y: 4)
-                    .padding(.top, 16)
-
-                    Spacer()
+                        .padding(10)
+                        .allowsHitTesting(false)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            // Floating Bottom Timeline Deck (adapts cleanly to 24h Clock or Solar Sunrise/Sunset)
-            HStack(spacing: 14) {
-                Button {
-                    store.toggleTimelinePlayback()
-                } label: {
-                    Image(systemName: store.isPlayingTimeline ? "pause.fill" : "play.fill")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 28, height: 22)
-                }
-                .studioPrimaryButton()
-                .help(store.t("6 秒快速预览全天变化", "Preview full day cycle in 6 seconds"))
-
-                let currentTOD = TimeOfDay(minutesSinceMidnight: Int(store.currentMinute.rounded()))
-                if driver == .solar {
-                    let phase = SolarPhase.inferred(from: currentTOD)
-                    HStack(spacing: 6) {
-                        Image(systemName: store.solarPhaseIcon(phase))
-                            .foregroundStyle(.orange)
-                        Text(store.solarPhaseLabel(phase))
-                            .font(.system(.headline, design: .rounded))
-                    }
-                    .frame(minWidth: 96, alignment: .leading)
-                } else {
-                    Text(currentTOD.formatted)
-                        .font(.system(size: 22, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .frame(width: 72, alignment: .leading)
-                }
-
-                Slider(value: $store.currentMinute, in: 0...1439) { _ in
-                    if let active = store.activeKeyframeAtCurrentTime {
-                        store.selectedFrameID = active.id
-                    }
-                }
-
-                Text(driver == .solar ? store.t("随太阳轨迹", "Solar Arc") : store.t("24 小时", "24h Clock"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(.quaternary.opacity(0.6), in: Capsule())
+            .onDrop(of: [.fileURL], isTargeted: $isCanvasDropTargeted) { providers in
+                guard let targetID = activeFrame?.id else { return false }
+                return handleImageDrop(providers: providers, for: targetID)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+
+            // Floating Liquid Glass Bottom Timeline Deck
+            HStack(spacing: 12) {
+                // Transport controls: Prev / Play-Pause / Next
+                HStack(spacing: 4) {
+                    Button {
+                        store.stepKeyframe(delta: -1)
+                    } label: {
+                        Image(systemName: "backward.frame.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(store.t("上一幕（⌘[）", "Previous Moment (⌘[)"))
+
+                    Button {
+                        store.toggleTimelinePlayback()
+                    } label: {
+                        Image(systemName: store.isPlayingTimeline ? "pause.fill" : "play.fill")
+                            .font(.callout.weight(.semibold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .studioPrimaryButton()
+                    .help(store.t("预览全天变化（⌥⌘P）", "Preview Full Day Cycle (⌥⌘P)"))
+
+                    Button {
+                        store.stepKeyframe(delta: 1)
+                    } label: {
+                        Image(systemName: "forward.frame.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(store.t("下一幕（⌘]）", "Next Moment (⌘])"))
+                }
+
+                // Crisp Solar / 24-Hour Time Readout
+                let currentTOD = TimeOfDay(minutesSinceMidnight: Int(store.currentMinute.rounded()) % 1440)
+                let inferredPhase = SolarPhase.inferred(from: currentTOD)
+                if driver == .solar {
+                    HStack(spacing: 6) {
+                        Image(systemName: store.solarPhaseIcon(inferredPhase))
+                            .font(.body)
+                            .foregroundStyle(solarPhaseColor(inferredPhase))
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(store.solarPhaseLabel(inferredPhase))
+                                .font(.system(.callout, design: .rounded).weight(.semibold))
+                                .lineLimit(1)
+                            Text(currentTOD.formatted)
+                                .font(.system(.caption2, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(minWidth: 88, alignment: .leading)
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: store.solarPhaseIcon(inferredPhase))
+                            .font(.callout)
+                            .foregroundStyle(solarPhaseColor(inferredPhase))
+                            .frame(width: 16)
+                        Text(currentTOD.formatted)
+                            .font(.system(size: 19, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                    }
+                    .frame(width: 82, alignment: .leading)
+                }
+
+                // Continuous Real-Time Atmospheric Sky Scrubber (generous horizontal room for precision dragging)
+                TimelineScrubberView(
+                    currentMinute: store.currentMinute,
+                    keyframes: store.sortedKeyframes,
+                    activeFrameID: sample?.activeFrameID ?? store.selectedFrameID,
+                    hasImageForFrame: { store.frameImages[$0] != nil },
+                    driver: driver,
+                    onScrub: { newMinute in
+                        store.scrub(to: newMinute)
+                    }
+                )
+
+                // Compact Driver Switcher Icon -> Opens Wallpaper Inspector
+                Button {
+                    withAnimation(.snappy) {
+                        store.showInspector = true
+                        store.inspectorTab = .project
+                    }
+                } label: {
+                    Image(systemName: driver == .solar ? "sun.horizon.fill" : "clock")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(.quaternary.opacity(0.55), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(
+                    driver == .solar
+                        ? store.t("当前：随日出日落（点击切换设置）", "Mode: Sunrise & Sunset (click to configure)")
+                        : store.t("当前：按 24 小时（点击切换设置）", "Mode: 24-Hour Clock (click to configure)")
+                )
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
             .studioGlassSurface(cornerRadius: 18)
         }
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 14)
+    }
+
+    @ViewBuilder
+    private func stageContextBadge(recipe: Recipe, sample: TimelineSample?) -> some View {
+        HStack(spacing: 8) {
+            if let sample,
+               recipe.mode == .lighting,
+               sample.fromFrameID != sample.toFrameID,
+               sample.weight > 0.01 && sample.weight < 0.99,
+               let fromKF = recipe.keyframes.first(where: { $0.id == sample.fromFrameID }),
+               let toKF = recipe.keyframes.first(where: { $0.id == sample.toFrameID }) {
+                let pct = Int((sample.weight * 100).rounded())
+                HStack(spacing: 5) {
+                    Image(systemName: "circle.lefthalf.filled")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text("\(momentShortLabel(fromKF, driver: recipe.schedule.effectiveDriver)) → \(momentShortLabel(toKF, driver: recipe.schedule.effectiveDriver)) · \(pct)%")
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(.quaternary.opacity(0.55), in: Capsule())
+                .layoutPriority(1)
+            } else if let frame = activeFrame {
+                Text(momentShortLabel(frame, driver: recipe.schedule.effectiveDriver))
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(.quaternary.opacity(0.55), in: Capsule())
+                    .layoutPriority(1)
+            }
+        }
+    }
+
+    private func momentShortLabel(_ kf: KeyframeSpec, driver: ScheduleDriver) -> String {
+        if driver == .solar {
+            return store.solarPhaseLabel(kf.effectiveSolarPhase)
+        }
+        return kf.time.formatted
+    }
+
+    @ViewBuilder
+    private func liveStageArtwork(recipe: Recipe, sample: TimelineSample?) -> some View {
+        let fromID = sample?.fromFrameID ?? activeFrame?.id
+        let toID = sample?.toFrameID
+        let weight = sample?.weight ?? 0.0
+
+        let fromImg = fromID.flatMap { store.frameImages[$0] }
+        let toImg = toID.flatMap { store.frameImages[$0] }
+
+        if let baseImg = fromImg ?? activeFrame.flatMap({ store.frameImages[$0.id] }) {
+            ZStack {
+                Image(nsImage: baseImg)
+                    .resizable()
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+
+                // Live GPU-composited smoothstep lighting transition during real-time scrubbing & playback
+                if recipe.mode == .lighting,
+                   let nextImg = toImg,
+                   fromID != toID,
+                   weight > 0.001 {
+                    Image(nsImage: nextImg)
+                        .resizable()
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .opacity(weight)
+                }
+            }
+            .compositingGroup()
+            .overlay {
+                if store.showSafeAreaOverlay {
+                    SafeAreaOverlayView(language: store.appLanguage)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .padding(12)
+        } else {
+            emptyFrameOnboarding(for: activeFrame, isFirstFrame: activeFrame?.id == recipe.keyframes.first?.id)
+        }
     }
 
     private func emptyFrameOnboarding(for frame: KeyframeSpec?, isFirstFrame: Bool) -> some View {
@@ -412,8 +647,8 @@ struct ContentView: View {
                     .foregroundStyle(.white)
 
                 Text(isFirstFrame
-                     ? store.t("先试画 1 张底图（或直接导入你自己的照片），确认风格和桌面留白满意后，再一键生成剩余画面。", "Generate 1 anchor frame (or import your own photo) to confirm style and safe areas before generating the rest.")
-                     : store.t("你可以用 AI 按左侧设定的光线与剧情画出这一张，或直接导入本机照片。", "Generate this moment with AI or import a local photo."))
+                     ? store.t("先试画 1 张底图（或直接拖入你自己的照片），确认风格和桌面留白满意后，再一键生成剩余画面。", "Generate 1 anchor frame (or drag & drop your own photo here) to confirm style and safe areas before generating the rest.")
+                     : store.t("你可以用 AI 按设定画出这一张，或直接从访达拖入本地照片到这里。", "Generate this moment with AI, or drag & drop a local photo right onto this canvas."))
                     .font(.callout)
                     .foregroundStyle(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
@@ -453,24 +688,17 @@ struct ContentView: View {
         ZStack {
             LinearGradient(
                 colors: [
-                    Color.accentColor.opacity(0.10),
+                    Color.accentColor.opacity(0.09),
                     Color.clear,
-                    Color.indigo.opacity(0.08),
+                    Color.indigo.opacity(0.07),
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 30) {
-                HStack {
-                    Spacer()
-                    languageMenu
-                        .studioSecondaryButton()
-                }
-                .padding(.horizontal, 12)
-
-                Spacer(minLength: 0)
+            VStack(spacing: 28) {
+                Spacer(minLength: 12)
 
                 VStack(spacing: 10) {
                     Image(systemName: "sun.and.horizon.fill")
@@ -517,8 +745,8 @@ struct ContentView: View {
                     welcomeCard(
                         title: store.t("打开已有项目", "Open Existing Project"),
                         subtitle: store.t(
-                            "打开任意壁纸项目文件夹（包括 AI 助手帮你做好初稿的目录），直接预览微调并导出。",
-                            "Open any existing wallpaper folder — including projects drafted by your AI agent."
+                            "打开任意壁纸项目文件夹（或直接拖入此窗口），实时预览微调并一键导出原生壁纸。",
+                            "Open any existing wallpaper folder (or drop it right here) to preview, refine, and export."
                         ),
                         icon: "folder.fill",
                         tint: .blue
@@ -528,23 +756,151 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: 880)
 
+                if !store.recentProjects.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(store.t("最近打开的项目", "Recent Projects"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(store.recentProjects) { item in
+                                    Button {
+                                        store.openProject(at: URL(fileURLWithPath: item.path))
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            if let thumb = store.recentProjectThumbnails[item.path] {
+                                                Image(nsImage: thumb)
+                                                    .resizable()
+                                                    .aspectRatio(16.0 / 9.0, contentMode: .fill)
+                                                    .frame(width: 64, height: 36)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                            } else {
+                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    .fill(.quaternary)
+                                                    .frame(width: 64, height: 36)
+                                                    .overlay {
+                                                        Image(systemName: "photo")
+                                                            .font(.caption)
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                            }
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(item.title)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .lineLimit(1)
+                                                Text("\(store.modeLabel(item.mode)) · \(store.driverLabel(item.driver))")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .studioGlassSurface(cornerRadius: 12, interactive: true)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 2)
+                        }
+                    }
+                    .frame(maxWidth: 880)
+                }
+
                 Button {
-                    store.showSettingsSheet = true
+                    store.selectedSettingsTab = .keys
+                    openSettings()
                 } label: {
-                    Label(store.t("配置自己的 API 密钥（仅存本机钥匙串）", "Set Up Your API Keys (Local Keychain)"), systemImage: "key.fill")
+                    Label(store.t("偏好设置与 API 密钥（仅存本机钥匙串）", "Settings & API Keys (Local Keychain)"), systemImage: "gearshape")
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                 }
                 .studioSecondaryButton()
                 .controlSize(.large)
 
-                Spacer(minLength: 0)
+                Spacer(minLength: 12)
             }
             .padding(28)
         }
+        .overlay {
+            if isWelcomeDropTargeted {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+                    .padding(16)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isWelcomeDropTargeted) { providers in
+            handleProjectFolderDrop(providers: providers)
+        }
     }
 
-    // MARK: - Shared UI Helpers
+    // MARK: - Shared UI & Drag-Drop Helpers
+
+    private func handleImageDrop(providers: [NSItemProvider], for frameID: String) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let direct = item as? URL {
+                url = direct
+            } else {
+                url = nil
+            }
+            guard let fileURL = url else { return }
+            Task { @MainActor in
+                store.importFrameImage(from: fileURL, for: frameID)
+            }
+        }
+        return true
+    }
+
+    private func handleProjectFolderDrop(providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let direct = item as? URL {
+                url = direct
+            } else {
+                url = nil
+            }
+            guard let targetURL = url else { return }
+            Task { @MainActor in
+                store.openProject(at: targetURL)
+            }
+        }
+        return true
+    }
+
+    private func closestFrameID(to time: TimeOfDay?, in frames: [KeyframeSpec]) -> String? {
+        guard let time, !frames.isEmpty else { return nil }
+        return frames.min(by: { a, b in
+            let da = min(abs(a.time.minutesSinceMidnight - time.minutesSinceMidnight), 1440 - abs(a.time.minutesSinceMidnight - time.minutesSinceMidnight))
+            let db = min(abs(b.time.minutesSinceMidnight - time.minutesSinceMidnight), 1440 - abs(b.time.minutesSinceMidnight - time.minutesSinceMidnight))
+            return da < db
+        })?.id
+    }
+
+    private func solarPhaseColor(_ phase: SolarPhase) -> Color {
+        switch phase {
+        case .dawn: return .pink
+        case .sunrise, .sunset: return .orange
+        case .morning, .noon: return .yellow
+        case .afternoon: return .orange.opacity(0.85)
+        case .dusk: return .purple
+        case .night: return .indigo
+        }
+    }
 
     @ViewBuilder
     private var floatingToastOverlay: some View {
@@ -592,25 +948,6 @@ struct ContentView: View {
         }
     }
 
-    private var languageMenu: some View {
-        Menu {
-            ForEach(AppLanguage.allCases) { lang in
-                Button {
-                    store.appLanguage = lang
-                } label: {
-                    if store.appLanguage == lang {
-                        Label(lang.displayTitle(in: store.appLanguage), systemImage: "checkmark")
-                    } else {
-                        Text(lang.displayTitle(in: store.appLanguage))
-                    }
-                }
-            }
-        } label: {
-            Label(store.appLanguage.isChinese ? "中/EN" : "EN/中", systemImage: "globe")
-        }
-        .help(store.t("切换界面语言", "Switch UI Language"))
-    }
-
     private func welcomeCard(
         title: String,
         subtitle: String,
@@ -633,7 +970,7 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, minHeight: 162, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 148, maxHeight: 168, alignment: .topLeading)
             .padding(18)
             .studioGlassSurface(cornerRadius: 20, interactive: true)
         }
@@ -667,21 +1004,21 @@ struct SafeAreaOverlayView: View {
 
             ZStack(alignment: .topLeading) {
                 Rectangle()
-                    .fill(Color.red.opacity(0.20))
+                    .fill(Color.red.opacity(0.18))
                     .frame(width: w, height: menuH)
 
-                Rectangle()
-                    .fill(Color.red.opacity(0.40))
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.red.opacity(0.38))
                     .frame(width: notchW, height: notchH)
                     .offset(x: (w - notchW) / 2.0, y: 0)
 
                 Rectangle()
-                    .fill(Color.orange.opacity(0.20))
+                    .fill(Color.orange.opacity(0.18))
                     .frame(width: w, height: dockH)
                     .offset(x: 0, y: h - dockH)
 
                 Rectangle()
-                    .fill(Color.cyan.opacity(0.13))
+                    .fill(Color.cyan.opacity(0.12))
                     .frame(width: iconW, height: max(0, h - menuH - dockH))
                     .offset(x: w - iconW, y: menuH)
 
@@ -691,7 +1028,7 @@ struct SafeAreaOverlayView: View {
                     .offset(x: cropInset, y: 0)
 
                 Rectangle()
-                    .stroke(Color.white.opacity(0.65), lineWidth: 1)
+                    .stroke(Color.white.opacity(0.6), lineWidth: 1)
                     .frame(width: max(0, w - cropInset - max(cropInset, iconW)), height: max(0, h - menuH - dockH))
                     .offset(x: cropInset, y: menuH)
 
@@ -699,15 +1036,23 @@ struct SafeAreaOverlayView: View {
                     .font(.caption2.weight(.medium))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(.black.opacity(0.58), in: Capsule())
+                    .background(.black.opacity(0.60), in: Capsule())
                     .foregroundStyle(.white)
                     .offset(x: cropInset + 8, y: menuH + 6)
+
+                Text(language.t("16:10 裁切边界", "16:10 Crop"))
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.black.opacity(0.60), in: Capsule())
+                    .foregroundStyle(Color.green.opacity(0.95))
+                    .offset(x: max(cropInset + 8, w - cropInset - iconW - 96), y: menuH + 6)
 
                 Text(language.t("底部程序坞留白区", "Dock Safe Margin"))
                     .font(.caption2.weight(.medium))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(.black.opacity(0.58), in: Capsule())
+                    .background(.black.opacity(0.60), in: Capsule())
                     .foregroundStyle(.white)
                     .offset(x: cropInset + 8, y: h - dockH - 26)
             }

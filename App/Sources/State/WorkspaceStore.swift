@@ -1,6 +1,7 @@
 import AppKit
 import DynamicStoryCore
 import Foundation
+import ImageIO
 import Observation
 
 enum InspectorTab: String, CaseIterable, Identifiable, Hashable {
@@ -17,9 +18,29 @@ enum InspectorTab: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
+enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
+    case general
+    case keys
+
+    var id: String { rawValue }
+}
+
+struct RecentProject: Codable, Identifiable, Hashable, Sendable {
+    var id: String { path }
+    let path: String
+    let title: String
+    let mode: WallpaperMode
+    let driver: ScheduleDriver
+    let lastOpenedAt: Date
+}
+
 @MainActor
 @Observable
 final class WorkspaceStore {
+    private static let recentProjectsKey = "dsw.recentProjects.v1"
+    private static let safeAreaDefaultKey = "dsw.showSafeAreaOverlay"
+    private static let playbackDurationKey = "dsw.playbackDurationSeconds"
+
     var appLanguage: AppLanguage = AppLanguage.loadSaved() {
         didSet { appLanguage.save() }
     }
@@ -28,18 +49,38 @@ final class WorkspaceStore {
     var recipe: Recipe?
     var selectedFrameID: String?
     var inspectorTab: InspectorTab = .frame
+    var selectedSettingsTab: SettingsTab = .general
     var showInspector: Bool = true
     var showExportSheet: Bool = false
-    var showSettingsSheet: Bool = false
+    var hasUnsavedChanges: Bool = false
+    var pendingAutoOpenSettings: Bool = false
 
     // Preview & 24h / solar scrubber state
     var currentMinute: Double = 13.5 * 60.0
-    var showSafeAreaOverlay: Bool = true
+    var showSafeAreaOverlay: Bool = {
+        if UserDefaults.standard.object(forKey: WorkspaceStore.safeAreaDefaultKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: WorkspaceStore.safeAreaDefaultKey)
+    }() {
+        didSet { UserDefaults.standard.set(showSafeAreaOverlay, forKey: Self.safeAreaDefaultKey) }
+    }
+    var playbackDurationSeconds: Double = {
+        let saved = UserDefaults.standard.double(forKey: WorkspaceStore.playbackDurationKey)
+        return saved >= 4.0 ? saved : 8.0
+    }() {
+        didSet { UserDefaults.standard.set(playbackDurationSeconds, forKey: Self.playbackDurationKey) }
+    }
     var isPlayingTimeline: Bool = false
 
-    // Cached images, QA, validation, export
+    // Cached images, fast thumbnails, dimensions, QA, validation, export, recent projects
     var frameImages: [String: NSImage] = [:]
+    var frameThumbnails: [String: NSImage] = [:]
+    var frameDimensions: [String: (width: Int, height: Int)] = [:]
     var historyByFrame: [String: [HistoryVersion]] = [:]
+    var historyThumbnails: [URL: NSImage] = [:]
+    var recentProjects: [RecentProject] = []
+    var recentProjectThumbnails: [String: NSImage] = [:]
     var validationReport: ValidationReport?
     var qaReport: QAReport?
     var lastPackResult: PackResult?
@@ -51,11 +92,14 @@ final class WorkspaceStore {
     var statusBanner: String?
     var errorMessage: String?
 
+    private var isSyncingSelectionFromTimeline = false
     private var playbackTask: Task<Void, Never>?
     private var bannerDismissTask: Task<Void, Never>?
+    private var autoSaveTask: Task<Void, Never>?
     private let keychainStore = KeychainCredentialStore()
 
     init() {
+        loadRecentProjects()
         refreshCredentialStatuses()
         autoOpenCommandLineProjectIfProvided()
     }
@@ -175,6 +219,79 @@ final class WorkspaceStore {
                 inspectorTab = tab
             }
         }
+        if let idx = args.firstIndex(of: "--minute"), idx + 1 < args.count,
+           let minute = Double(args[idx + 1]) {
+            scrub(to: minute)
+        }
+        if let idx = args.firstIndex(of: "--settings-tab"), idx + 1 < args.count,
+           let tab = SettingsTab(rawValue: args[idx + 1]) {
+            selectedSettingsTab = tab
+        }
+        if args.contains("--open-settings") {
+            pendingAutoOpenSettings = true
+        }
+    }
+
+    // MARK: - Recent Projects
+
+    private func loadRecentProjects() {
+        guard let data = UserDefaults.standard.data(forKey: Self.recentProjectsKey),
+              let decoded = try? JSONDecoder().decode([RecentProject].self, from: data) else {
+            recentProjects = []
+            return
+        }
+        let valid = decoded.filter { item in
+            let dir = URL(fileURLWithPath: item.path)
+            return FileManager.default.fileExists(atPath: dir.appendingPathComponent("project.json").path)
+        }
+        recentProjects = valid
+        refreshRecentProjectThumbnails()
+    }
+
+    private func recordRecentProject(workspace ws: ProjectWorkspace, recipe: Recipe) {
+        let entry = RecentProject(
+            path: ws.rootURL.standardizedFileURL.path,
+            title: recipe.title,
+            mode: recipe.mode,
+            driver: recipe.schedule.effectiveDriver,
+            lastOpenedAt: Date()
+        )
+        var list = recentProjects.filter { $0.path != entry.path }
+        list.insert(entry, at: 0)
+        if list.count > 6 {
+            list = Array(list.prefix(6))
+        }
+        recentProjects = list
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: Self.recentProjectsKey)
+        }
+        refreshRecentProjectThumbnails()
+    }
+
+    func clearRecentProjects() {
+        recentProjects = []
+        recentProjectThumbnails = [:]
+        UserDefaults.standard.removeObject(forKey: Self.recentProjectsKey)
+    }
+
+    private func refreshRecentProjectThumbnails() {
+        var thumbs: [String: NSImage] = recentProjectThumbnails
+        for item in recentProjects where thumbs[item.path] == nil {
+            if let ws = try? ProjectWorkspace.open(at: URL(fileURLWithPath: item.path)),
+               let r = try? ws.loadRecipe() {
+                let sorted = r.keyframes.sorted { $0.time < $1.time }
+                let preferred = sorted.min(by: {
+                    abs($0.time.minutesSinceMidnight - r.schedule.lightAppearanceFrame.minutesSinceMidnight)
+                        < abs($1.time.minutesSinceMidnight - r.schedule.lightAppearanceFrame.minutesSinceMidnight)
+                }) ?? sorted.first
+                if let id = preferred?.id,
+                   let imgURL = ws.resolveFrameURL(for: id),
+                   let thumb = Self.makeFastThumbnail(at: imgURL, maxPixelSize: 320) {
+                    thumbs[item.path] = thumb
+                }
+            }
+        }
+        recentProjectThumbnails = thumbs
     }
 
     // MARK: - Workspace Lifecycle
@@ -217,6 +334,10 @@ final class WorkspaceStore {
         panel.prompt = t("打开", "Open")
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        openProject(at: url)
+    }
+
+    func openProject(at url: URL) {
         do {
             let ws = try ProjectWorkspace.open(at: url)
             try loadWorkspace(ws)
@@ -227,32 +348,62 @@ final class WorkspaceStore {
     }
 
     func loadWorkspace(_ ws: ProjectWorkspace) throws {
+        stopTimelinePlayback()
+        autoSaveTask?.cancel()
         let loaded = try ws.loadRecipe()
         self.workspace = ws
         self.recipe = loaded
+        self.hasUnsavedChanges = false
         self.currentMinute = Double(loaded.schedule.lightAppearanceFrame.minutesSinceMidnight)
-        self.selectedFrameID = self.activeKeyframeAtCurrentTime?.id ?? loaded.keyframes.first?.id
+        isSyncingSelectionFromTimeline = true
+        self.selectedFrameID = self.currentCanvasSample?.activeFrameID ?? loaded.keyframes.first?.id
+        isSyncingSelectionFromTimeline = false
         self.qaReport = nil
         self.lastPackResult = nil
         reloadFromDisk()
+        recordRecentProject(workspace: ws, recipe: loaded)
     }
 
     func reloadFromDisk() {
-        guard let ws = workspace, let recipe else { return }
+        guard let ws = workspace else { return }
+        if let diskRecipe = try? ws.loadRecipe(), !hasUnsavedChanges {
+            recipe = diskRecipe
+        }
+        guard let recipe else { return }
         validationReport = RecipeValidator.validate(recipe, workspace: ws)
 
         var loadedImages: [String: NSImage] = [:]
+        var loadedThumbs: [String: NSImage] = [:]
+        var loadedDims: [String: (width: Int, height: Int)] = [:]
         var loadedHistory: [String: [HistoryVersion]] = [:]
+        var loadedHistoryThumbs: [URL: NSImage] = [:]
+
         for kf in recipe.keyframes {
-            if let url = ws.resolveFrameURL(for: kf.id), let img = NSImage(contentsOf: url) {
-                loadedImages[kf.id] = img
+            if let url = ws.resolveFrameURL(for: kf.id) {
+                if let img = NSImage(contentsOf: url) {
+                    loadedImages[kf.id] = img
+                }
+                if let thumb = Self.makeFastThumbnail(at: url, maxPixelSize: 280) {
+                    loadedThumbs[kf.id] = thumb
+                }
+                if let dims = Self.readPixelDimensions(at: url) {
+                    loadedDims[kf.id] = dims
+                }
             }
             if let versions = try? ws.listHistory(for: kf.id) {
                 loadedHistory[kf.id] = versions
+                for version in versions.prefix(12) {
+                    if let thumb = Self.makeFastThumbnail(at: version.url, maxPixelSize: 200) {
+                        loadedHistoryThumbs[version.url] = thumb
+                    }
+                }
             }
         }
         frameImages = loadedImages
+        frameThumbnails = loadedThumbs
+        frameDimensions = loadedDims
         historyByFrame = loadedHistory
+        historyThumbnails = loadedHistoryThumbs
 
         let qaFile = ws.previewsDirectory.appendingPathComponent("qa-report.json")
         if let data = try? Data(contentsOf: qaFile),
@@ -261,18 +412,37 @@ final class WorkspaceStore {
         }
     }
 
-    func saveCurrentRecipe() {
-        guard let ws = workspace, let recipe else { return }
-        do {
-            try ws.saveRecipe(recipe)
-            validationReport = RecipeValidator.validate(recipe, workspace: ws)
-            showToast(t("已保存修改", "Changes saved"))
-        } catch {
-            errorMessage = error.localizedDescription
+    /// Marks the in-memory recipe as modified and schedules a quiet debounced auto-save
+    /// so user edits persist smoothly and stay synced with `dsw` CLI.
+    func markRecipeDirty() {
+        hasUnsavedChanges = true
+        autoSaveTask?.cancel()
+        autoSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled, let self else { return }
+            self.saveCurrentRecipe(silent: true)
         }
     }
 
-    // MARK: - Keyframe Editing
+    func saveCurrentRecipe(silent: Bool = false) {
+        autoSaveTask?.cancel()
+        guard let ws = workspace, let recipe else { return }
+        do {
+            try ws.saveRecipe(recipe)
+            hasUnsavedChanges = false
+            validationReport = RecipeValidator.validate(recipe, workspace: ws)
+            recordRecentProject(workspace: ws, recipe: recipe)
+            if !silent {
+                showToast(t("已保存修改", "Changes saved"))
+            }
+        } catch {
+            if !silent {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Keyframe Editing & Selection
 
     var sortedKeyframes: [KeyframeSpec] {
         (recipe?.keyframes ?? []).sorted { $0.time < $1.time }
@@ -283,10 +453,50 @@ final class WorkspaceStore {
         return recipe.keyframes.filter { frameImages[$0.id] == nil }.count
     }
 
+    var currentCanvasSample: TimelineSample? {
+        guard let recipe else { return nil }
+        return TimelinePlanner.sample(at: currentMinute, in: recipe)
+    }
+
+    /// Select a keyframe explicitly from user click / keyboard navigation, jumping the timeline to its exact timestamp.
     func selectFrame(_ kf: KeyframeSpec) {
         stopTimelinePlayback()
+        isSyncingSelectionFromTimeline = true
         selectedFrameID = kf.id
+        isSyncingSelectionFromTimeline = false
         currentMinute = Double(kf.time.minutesSinceMidnight)
+    }
+
+    /// Handles SwiftUI `List(selection:)` changes from both mouse clicks and Up/Down arrow keys.
+    func handleSidebarSelectionChange(_ newID: String?) {
+        guard !isSyncingSelectionFromTimeline,
+              let newID,
+              let kf = sortedKeyframes.first(where: { $0.id == newID }) else { return }
+        stopTimelinePlayback()
+        currentMinute = Double(kf.time.minutesSinceMidnight)
+    }
+
+    /// Steps backward (-1) or forward (+1) through sorted keyframes with wrap-around.
+    func stepKeyframe(delta: Int) {
+        let frames = sortedKeyframes
+        guard !frames.isEmpty else { return }
+        let currentIndex = frames.firstIndex(where: { $0.id == selectedFrameID }) ?? 0
+        let nextIndex = (currentIndex + delta + frames.count) % frames.count
+        selectFrame(frames[nextIndex])
+    }
+
+    /// Continuous 120Hz scrubbing entry point — updates preview and active sidebar frame immediately on every drag event.
+    func scrub(to minute: Double) {
+        if isPlayingTimeline {
+            stopTimelinePlayback()
+        }
+        let clamped = max(0.0, min(1439.99, minute))
+        currentMinute = clamped
+        if let sample = currentCanvasSample, selectedFrameID != sample.activeFrameID {
+            isSyncingSelectionFromTimeline = true
+            selectedFrameID = sample.activeFrameID
+            isSyncingSelectionFromTimeline = false
+        }
     }
 
     func addKeyframe() {
@@ -332,12 +542,14 @@ final class WorkspaceStore {
         }
         recipe = current
         if selectedFrameID == id {
-            selectedFrameID = current.keyframes.first?.id
+            if let first = current.keyframes.sorted(by: { $0.time < $1.time }).first {
+                selectFrame(first)
+            }
         }
         saveCurrentRecipe()
     }
 
-    // MARK: - Reference & BYO Frame Import
+    // MARK: - Reference & BYO Frame Import (Picker + Drag & Drop)
 
     func importReference(role: ReferenceRole) {
         guard let ws = workspace, var current = recipe else { return }
@@ -364,6 +576,7 @@ final class WorkspaceStore {
             current.references = refs
             recipe = current
             try ws.saveRecipe(current)
+            hasUnsavedChanges = false
             reloadFromDisk()
             showToast(t("已导入参考图片", "Imported reference image"))
         } catch {
@@ -372,7 +585,6 @@ final class WorkspaceStore {
     }
 
     func importFrameImage(for frameID: String) {
-        guard let ws = workspace else { return }
         let panel = NSOpenPanel()
         panel.title = t("选择本地图片放入这一幕", "Choose a Local Image for This Moment")
         panel.allowedContentTypes = [.png, .jpeg, .heic, .webP]
@@ -380,10 +592,20 @@ final class WorkspaceStore {
         panel.allowsMultipleSelection = false
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        importFrameImage(from: url, for: frameID)
+    }
+
+    func importFrameImage(from url: URL, for frameID: String) {
+        guard let ws = workspace else { return }
+        let ext = url.pathExtension.lowercased()
+        let allowed = Set(["png", "jpg", "jpeg", "heic", "webp", "tiff", "tif"])
+        guard allowed.contains(ext) else {
+            errorMessage = t("请拖入 PNG、JPG、HEIC 或 WebP 图片文件。", "Please drop a PNG, JPG, HEIC, or WebP image file.")
+            return
+        }
         do {
             let data = try Data(contentsOf: url)
-            let ext = url.pathExtension.isEmpty ? "png" : url.pathExtension.lowercased()
-            _ = try ws.saveFrameImage(data, for: frameID, fileExtension: ext)
+            _ = try ws.saveFrameImage(data, for: frameID, fileExtension: ext == "jpeg" ? "jpg" : ext)
             reloadFromDisk()
             showToast(t("已更新画面（旧版已自动保留在历史记录）", "Updated frame (previous version kept in History)"))
         } catch {
@@ -405,18 +627,11 @@ final class WorkspaceStore {
     // MARK: - Timeline Playback
 
     var activeKeyframeAtCurrentTime: KeyframeSpec? {
-        let sorted = sortedKeyframes
-        guard !sorted.isEmpty else { return nil }
-        let minute = Int(currentMinute.rounded()) % 1440
-        var active = sorted.last!
-        for kf in sorted {
-            if kf.time.minutesSinceMidnight <= minute {
-                active = kf
-            } else {
-                break
-            }
+        if let sample = currentCanvasSample,
+           let match = sortedKeyframes.first(where: { $0.id == sample.activeFrameID }) {
+            return match
         }
-        return active
+        return sortedKeyframes.first
     }
 
     func toggleTimelinePlayback() {
@@ -425,12 +640,17 @@ final class WorkspaceStore {
         } else {
             isPlayingTimeline = true
             playbackTask = Task { [weak self] in
+                let fps = 60.0
+                let tickNanos = UInt64((1.0 / fps) * 1_000_000_000)
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(50))
+                    try? await Task.sleep(nanoseconds: tickNanos)
                     guard let self, self.isPlayingTimeline else { break }
-                    self.currentMinute = (self.currentMinute + 12.0).truncatingRemainder(dividingBy: 1440.0)
-                    if let active = self.activeKeyframeAtCurrentTime {
-                        self.selectedFrameID = active.id
+                    let minutesPerTick = 1440.0 / max(2.0, self.playbackDurationSeconds * fps)
+                    self.currentMinute = (self.currentMinute + minutesPerTick).truncatingRemainder(dividingBy: 1440.0)
+                    if let sample = self.currentCanvasSample, self.selectedFrameID != sample.activeFrameID {
+                        self.isSyncingSelectionFromTimeline = true
+                        self.selectedFrameID = sample.activeFrameID
+                        self.isSyncingSelectionFromTimeline = false
                     }
                 }
             }
@@ -447,7 +667,7 @@ final class WorkspaceStore {
 
     func runStoryboardGeneration(idea: String, frameCount: Int) {
         guard let ws = workspace, let current = recipe else { return }
-        saveCurrentRecipe()
+        saveCurrentRecipe(silent: true)
         isBusy = true
         busyMessage = t("AI 正在构思全天分镜...", "Drafting your 24-hour storyboard...")
         errorMessage = nil
@@ -469,7 +689,10 @@ final class WorkspaceStore {
                 draft.references = current.references
                 try ws.saveRecipe(draft)
                 self.recipe = draft
-                self.selectedFrameID = draft.keyframes.first?.id
+                self.hasUnsavedChanges = false
+                if let first = draft.keyframes.sorted(by: { $0.time < $1.time }).first {
+                    self.selectFrame(first)
+                }
                 self.reloadFromDisk()
                 self.showToast(self.t("已生成 \(draft.keyframes.count) 幕分镜方案", "Drafted \(draft.keyframes.count) storyboard scenes"))
             } catch {
@@ -482,7 +705,7 @@ final class WorkspaceStore {
 
     func generateFrames(targetFrameID: String? = nil, anchorOnly: Bool = false) {
         guard let ws = workspace, let current = recipe else { return }
-        saveCurrentRecipe()
+        saveCurrentRecipe(silent: true)
         isBusy = true
         busyMessage = anchorOnly
             ? t("正在试画第一张底图...", "Generating your first anchor image...")
@@ -524,7 +747,7 @@ final class WorkspaceStore {
 
     func runQA(autoAlign: Bool) {
         guard let ws = workspace else { return }
-        saveCurrentRecipe()
+        saveCurrentRecipe(silent: true)
         isBusy = true
         busyMessage = autoAlign
             ? t("正在检查并自动对齐微小偏移...", "Checking & auto-aligning frames...")
@@ -565,7 +788,7 @@ final class WorkspaceStore {
 
     func packHEIC(autoAlign: Bool) {
         guard let ws = workspace else { return }
-        saveCurrentRecipe()
+        saveCurrentRecipe(silent: true)
         isBusy = true
         busyMessage = t("正在合成 macOS 原生动态壁纸...", "Building native macOS dynamic wallpaper...")
         errorMessage = nil
@@ -629,6 +852,12 @@ final class WorkspaceStore {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
+    func openSystemWallpaperSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     // MARK: - Keychain Credentials
 
     func refreshCredentialStatuses() {
@@ -653,5 +882,31 @@ final class WorkspaceStore {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - Fast ImageIO Thumbnail & Metadata Helpers
+
+    private static func makeFastThumbnail(at url: URL, maxPixelSize: Int) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    private static func readPixelDimensions(at url: URL) -> (width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int else {
+            return nil
+        }
+        return (width, height)
     }
 }

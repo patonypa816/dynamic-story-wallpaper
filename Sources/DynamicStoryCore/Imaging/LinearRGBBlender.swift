@@ -157,7 +157,147 @@ public struct TimelinePlan: Sendable, Hashable, Codable {
     }
 }
 
+/// Live timeline sample at any continuous minute in `[0, 1440)` for interactive preview scrubbing.
+public struct TimelineSample: Sendable, Hashable {
+    public let minute: Double
+    public let fromFrameID: String
+    public let toFrameID: String
+    /// Smooth interpolation weight in `[0.0, 1.0]`. Always `0.0` in `.comic` mode (strictly zero blending).
+    public let weight: Double
+    /// Dominant keyframe ID at this timestamp (useful for highlighting the active row in the UI).
+    public let activeFrameID: String
+
+    public init(
+        minute: Double,
+        fromFrameID: String,
+        toFrameID: String,
+        weight: Double,
+        activeFrameID: String
+    ) {
+        self.minute = minute
+        self.fromFrameID = fromFrameID
+        self.toFrameID = toFrameID
+        self.weight = weight
+        self.activeFrameID = activeFrameID
+    }
+}
+
 public enum TimelinePlanner {
+    /// Evaluates the exact live frame (or smoothstep lighting blend pair) at any continuous minute in `[0, 1440)`.
+    /// Strictly returns `weight == 0.0` in `.comic` mode (never blends pixels).
+    public static func sample(at rawMinute: Double, in recipe: Recipe) -> TimelineSample? {
+        let sorted = recipe.keyframes.sorted { $0.time < $1.time }
+        guard !sorted.isEmpty else { return nil }
+
+        let minute = ((rawMinute.truncatingRemainder(dividingBy: 1440.0)) + 1440.0).truncatingRemainder(dividingBy: 1440.0)
+
+        if sorted.count == 1 {
+            let only = sorted[0]
+            return TimelineSample(
+                minute: minute,
+                fromFrameID: only.id,
+                toFrameID: only.id,
+                weight: 0.0,
+                activeFrameID: only.id
+            )
+        }
+
+        // Find cyclic neighbors around the 24-hour clock.
+        let times = sorted.map { Double($0.time.minutesSinceMidnight) }
+        var prevIndex = sorted.count - 1
+        var nextIndex = 0
+        for i in 0..<sorted.count {
+            if times[i] <= minute {
+                prevIndex = i
+                nextIndex = (i + 1) % sorted.count
+            } else {
+                break
+            }
+        }
+
+        let prevKF = sorted[prevIndex]
+        let nextKF = sorted[nextIndex]
+
+        // Comic mode iron rule: never blend pixels; crisp cut at each keyframe's timestamp.
+        if recipe.mode == .comic {
+            return TimelineSample(
+                minute: minute,
+                fromFrameID: prevKF.id,
+                toFrameID: prevKF.id,
+                weight: 0.0,
+                activeFrameID: prevKF.id
+            )
+        }
+
+        // Exact keyframe hit (within 0.001 min)
+        if abs(minute - times[prevIndex]) < 0.001 {
+            return TimelineSample(
+                minute: minute,
+                fromFrameID: prevKF.id,
+                toFrameID: prevKF.id,
+                weight: 0.0,
+                activeFrameID: prevKF.id
+            )
+        }
+
+        let prevTime = times[prevIndex]
+        let nextTime = times[nextIndex]
+
+        // Honor pure night plateau when there is an overnight gap between the night keyframe and day-start.
+        let nightRange = recipe.schedule.nightRange
+        let nightEndMin = Double(nightRange.end.minutesSinceMidnight)
+        let hasKeyframeStrictlyInsideNight = sorted.contains { kf in
+            kf.time != nightRange.start && nightRange.contains(kf.time)
+        }
+        let isNightToDayWrap = (prevTime >= nextTime)
+        if isNightToDayWrap && !hasKeyframeStrictlyInsideNight && abs(nightEndMin - nextTime) > 0.5 && nightEndMin < nextTime {
+            let currentTOD = TimeOfDay(minutesSinceMidnight: Int(minute.rounded(.down)) % 1440)
+            if nightRange.contains(currentTOD) {
+                return TimelineSample(
+                    minute: minute,
+                    fromFrameID: prevKF.id,
+                    toFrameID: prevKF.id,
+                    weight: 0.0,
+                    activeFrameID: prevKF.id
+                )
+            }
+            if minute >= nightEndMin && minute < nextTime {
+                let linearT = (minute - nightEndMin) / (nextTime - nightEndMin)
+                let clamped = max(0.0, min(1.0, linearT))
+                let smooth = clamped * clamped * (3.0 - 2.0 * clamped)
+                return TimelineSample(
+                    minute: minute,
+                    fromFrameID: prevKF.id,
+                    toFrameID: nextKF.id,
+                    weight: smooth,
+                    activeFrameID: smooth >= 0.5 ? nextKF.id : prevKF.id
+                )
+            }
+        }
+
+        let span: Double
+        let elapsed: Double
+        if nextTime > prevTime {
+            span = nextTime - prevTime
+            elapsed = minute - prevTime
+        } else {
+            span = (1440.0 - prevTime) + nextTime
+            elapsed = minute >= prevTime ? (minute - prevTime) : ((1440.0 - prevTime) + minute)
+        }
+
+        let linearT = span > 0 ? elapsed / span : 0.0
+        let clamped = max(0.0, min(1.0, linearT))
+        let smooth = clamped * clamped * (3.0 - 2.0 * clamped)
+
+        return TimelineSample(
+            minute: minute,
+            fromFrameID: prevKF.id,
+            toFrameID: nextKF.id,
+            weight: smooth,
+            activeFrameID: smooth >= 0.5 ? nextKF.id : prevKF.id
+        )
+    }
+
     /// Builds the final frame schedule & `apple_desktop:h24` time table for either lighting or comic mode.
     public static func plan(for recipe: Recipe) throws -> TimelinePlan {
         let sortedKeyframes = recipe.keyframes.sorted { $0.time < $1.time }

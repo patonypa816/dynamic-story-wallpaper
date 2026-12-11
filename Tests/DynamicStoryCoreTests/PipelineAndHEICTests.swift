@@ -186,3 +186,72 @@ func heicSolarRoundTrip() throws {
     #expect(solar.lightFrameIndex == 0)
     #expect(solar.solarEntries.count == 8)
 }
+
+@Test("TimelinePlanner.sample supports smoothstep lighting scrub, night plateau, and zero-blend comic cuts")
+func timelineLiveSampling() throws {
+    var lighting = Recipe.defaultTemplate(title: "Scrub Lighting", mode: .lighting)
+    lighting.keyframes = [
+        KeyframeSpec(id: "k1", time: try TimeOfDay(hour: 10, minute: 0), light: "Morning", action: "A"),
+        KeyframeSpec(id: "k2", time: try TimeOfDay(hour: 14, minute: 0), light: "Noon", action: "B"),
+        KeyframeSpec(id: "k3", time: try TimeOfDay(hour: 20, minute: 0), light: "Night", action: "C"),
+    ]
+    lighting.schedule.nightRange = TimeRange(
+        start: try TimeOfDay(hour: 20, minute: 0),
+        end: try TimeOfDay(hour: 8, minute: 0)
+    )
+
+    // Exact keyframe hit -> weight 0
+    let atTen = try #require(TimelinePlanner.sample(at: 10 * 60.0, in: lighting))
+    #expect(atTen.fromFrameID == "k1")
+    #expect(atTen.toFrameID == "k1")
+    #expect(atTen.weight == 0.0)
+    #expect(atTen.activeFrameID == "k1")
+
+    // Exact midpoint between 10:00 and 14:00 -> weight 0.5
+    let atNoon = try #require(TimelinePlanner.sample(at: 12 * 60.0, in: lighting))
+    #expect(atNoon.fromFrameID == "k1")
+    #expect(atNoon.toFrameID == "k2")
+    #expect(abs(atNoon.weight - 0.5) < 0.0001)
+    #expect(atNoon.activeFrameID == "k2")
+
+    // Pure night plateau at 02:00 AM -> holds k3 without fading into morning early
+    let atTwoAM = try #require(TimelinePlanner.sample(at: 2 * 60.0, in: lighting))
+    #expect(atTwoAM.fromFrameID == "k3")
+    #expect(atTwoAM.toFrameID == "k3")
+    #expect(atTwoAM.weight == 0.0)
+
+    // Dawn ramp between nightRange.end (08:00) and k1 (10:00) at 09:00 -> smooth midpoint 0.5
+    let atNineAM = try #require(TimelinePlanner.sample(at: 9 * 60.0, in: lighting))
+    #expect(atNineAM.fromFrameID == "k3")
+    #expect(atNineAM.toFrameID == "k1")
+    #expect(abs(atNineAM.weight - 0.5) < 0.0001)
+
+    // Negative & >1440 wrap-around safety
+    let wrappedNeg = try #require(TimelinePlanner.sample(at: -60.0, in: lighting)) // 23:00
+    #expect(wrappedNeg.fromFrameID == "k3")
+    #expect(wrappedNeg.weight == 0.0)
+
+    // Comic mode iron rule: strictly zero pixel blending
+    var comic = Recipe.defaultTemplate(title: "Scrub Comic", mode: .comic)
+    comic.keyframes = lighting.keyframes
+    let comicMid = try #require(TimelinePlanner.sample(at: 12 * 60.0, in: comic))
+    #expect(comicMid.fromFrameID == "k1")
+    #expect(comicMid.toFrameID == "k1")
+    #expect(comicMid.weight == 0.0)
+    #expect(comicMid.activeFrameID == "k1")
+
+    let comicAfterMidnight = try #require(TimelinePlanner.sample(at: 1 * 60.0, in: comic))
+    #expect(comicAfterMidnight.fromFrameID == "k3")
+    #expect(comicAfterMidnight.weight == 0.0)
+
+    // Edge cases: empty & single keyframe
+    var empty = lighting
+    empty.keyframes = []
+    #expect(TimelinePlanner.sample(at: 600, in: empty) == nil)
+
+    var single = lighting
+    single.keyframes = [lighting.keyframes[0]]
+    let one = try #require(TimelinePlanner.sample(at: 900, in: single))
+    #expect(one.fromFrameID == "k1")
+    #expect(one.weight == 0.0)
+}
