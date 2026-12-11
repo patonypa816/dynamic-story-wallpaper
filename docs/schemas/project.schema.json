@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/patonypa816/dynamic-story-wallpaper/schemas/project.schema.json",
+  "title": "Dynamic Story Wallpaper Recipe (v1)",
+  "description": "Shareable project.json recipe schema for Dynamic Story Wallpaper. MUST NEVER contain API keys or secrets.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "title",
+    "mode",
+    "schedule",
+    "canvas",
+    "styleBible",
+    "keyframes"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable project title."
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["lighting", "comic"],
+      "description": "'lighting' uses Linear RGB interpolation between few aligned keyframes; 'comic' switches independent story panels directly with zero pixel blending."
+    },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nightRange",
+        "targetFrameCount",
+        "lightAppearanceFrame",
+        "darkAppearanceFrame"
+      ],
+      "properties": {
+        "nightRange": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["start", "end"],
+          "properties": {
+            "start": { "$ref": "#/$defs/timeOfDay" },
+            "end": { "$ref": "#/$defs/timeOfDay" }
+          }
+        },
+        "targetFrameCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 96,
+          "description": "For lighting mode: >= keyframes.count (typically 24 or 48). For comic mode: MUST equal keyframes.count."
+        },
+        "lightAppearanceFrame": {
+          "$ref": "#/$defs/timeOfDay",
+          "description": "Timestamp used for macOS Light Mode static appearance and cover thumbnail."
+        },
+        "darkAppearanceFrame": {
+          "$ref": "#/$defs/timeOfDay",
+          "description": "Timestamp used for macOS Dark Mode static appearance."
+        }
+      }
+    },
+    "canvas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["aspectRatio", "safeAreaPreset", "anchorStrategy"],
+      "properties": {
+        "aspectRatio": {
+          "type": "string",
+          "default": "16:9",
+          "description": "v1.0 standard is '16:9' (with built-in 16:10 MacBook safe-area crop guides)."
+        },
+        "safeAreaPreset": {
+          "type": "string",
+          "default": "macos-standard"
+        },
+        "anchorStrategy": {
+          "type": "string",
+          "enum": ["anchor", "anchor_and_previous"]
+        },
+        "imageSize": {
+          "type": ["string", "null"],
+          "enum": ["1K", "2K", "4K", null]
+        }
+      }
+    },
+    "styleBible": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artStyle", "lockedElements", "safeAreaRule"],
+      "properties": {
+        "artStyle": { "type": "string" },
+        "lockedElements": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "safeAreaRule": { "type": "string" }
+      }
+    },
+    "references": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "anchorImage": {
+          "type": ["string", "null"],
+          "description": "Optional workspace-relative path to a user-supplied anchor photo/artwork, e.g. 'references/anchor.png'."
+        },
+        "characterSheets": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional workspace-relative paths to character or style reference images."
+        }
+      }
+    },
+    "providers": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "description": "Non-secret model preferences only. NEVER put API keys here.",
+      "properties": {
+        "imageProvider": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "model", "apiStyle"],
+          "properties": {
+            "kind": { "type": "string", "default": "gemini" },
+            "model": { "type": "string", "default": "gemini-nano-banana-2.1" },
+            "apiStyle": { "type": "string", "enum": ["interactions", "generateContent"] },
+            "baseURL": { "type": ["string", "null"] }
+          }
+        },
+        "storyteller": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["baseURL", "model"],
+          "properties": {
+            "baseURL": { "type": "string" },
+            "model": { "type": "string" }
+          }
+        }
+      }
+    },
+    "keyframes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "time", "light", "action", "reference"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "Unique filesystem-safe frame id, e.g. 'k01'."
+          },
+          "time": { "$ref": "#/$defs/timeOfDay" },
+          "light": { "type": "string" },
+          "action": { "type": "string" },
+          "reference": {
+            "type": "string",
+            "enum": ["anchor", "anchor+prev"]
+          },
+          "promptOverride": {
+            "type": ["string", "null"]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "timeOfDay": {
+      "type": "string",
+      "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+      "description": "24-hour wall-clock timestamp formatted as HH:MM."
+    }
+  }
+}
