@@ -13,7 +13,8 @@
 - `Sources/DynamicStoryCore/` — 核心引擎模块（Recipe、BYOK Providers、QA、双管线渲染、原生 HEIC 封装）
 - `Sources/DynamicStoryCLI/` — 命令行入口（`dsw`）
 - `Tests/DynamicStoryCoreTests/` — 核心引擎单元测试
-- [docs/MVP_ARCHITECTURE.md](docs/MVP_ARCHITECTURE.md) — 完整 MVP 架构、配方规范与分阶段实施蓝图
+- [docs/PRODUCT_SSOT.md](docs/PRODUCT_SSOT.md) — **产品唯一真实源档案（SSOT）**：最终公开形态的权威规范与验收标准
+- [docs/MVP_ARCHITECTURE.md](docs/MVP_ARCHITECTURE.md) — 早期 MVP 架构构思与技术图谱（参考文档）
 - [prototype/build_wallpaper.swift](prototype/build_wallpaper.swift) — 已实测验证的 5K Linear RGB 补帧与 `apple_desktop:h24` 原生 `.heic` 封装原型
 
 ## 快速验证
