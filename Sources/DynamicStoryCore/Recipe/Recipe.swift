@@ -1,0 +1,367 @@
+import Foundation
+
+/// A 24-hour wall-clock time represented as `HH:MM` (00:00 ... 23:59).
+public struct TimeOfDay: Sendable, Hashable, Comparable, Codable, CustomStringConvertible {
+    public let hour: Int
+    public let minute: Int
+
+    public init(hour: Int, minute: Int) throws {
+        guard (0...23).contains(hour), (0...59).contains(minute) else {
+            throw RecipeError.invalidTimeFormat(String(format: "%02d:%02d", hour, minute))
+        }
+        self.hour = hour
+        self.minute = minute
+    }
+
+    public init(parsing string: String) throws {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              parts[0].count == 2, parts[1].count == 2,
+              let h = Int(parts[0]), let m = Int(parts[1]),
+              (0...23).contains(h), (0...59).contains(m) else {
+            throw RecipeError.invalidTimeFormat(string)
+        }
+        self.hour = h
+        self.minute = m
+    }
+
+    public init(minutesSinceMidnight: Int) {
+        let normalized = ((minutesSinceMidnight % 1440) + 1440) % 1440
+        self.hour = normalized / 60
+        self.minute = normalized % 60
+    }
+
+    public var minutesSinceMidnight: Int {
+        hour * 60 + minute
+    }
+
+    /// Fraction of the 24-hour day in `[0.0, 1.0)`.
+    public var normalizedFraction: Double {
+        Double(minutesSinceMidnight) / 1440.0
+    }
+
+    public var formatted: String {
+        String(format: "%02d:%02d", hour, minute)
+    }
+
+    public var description: String {
+        formatted
+    }
+
+    public static func < (lhs: TimeOfDay, rhs: TimeOfDay) -> Bool {
+        lhs.minutesSinceMidnight < rhs.minutesSinceMidnight
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        try self.init(parsing: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(formatted)
+    }
+}
+
+/// Time range supporting overnight spans such as `20:00` -> `08:00`.
+public struct TimeRange: Sendable, Hashable, Codable {
+    public var start: TimeOfDay
+    public var end: TimeOfDay
+
+    public init(start: TimeOfDay, end: TimeOfDay) {
+        self.start = start
+        self.end = end
+    }
+
+    /// Returns whether `time` falls inside `[start, end)` on a 24-hour clock.
+    public func contains(_ time: TimeOfDay) -> Bool {
+        let s = start.minutesSinceMidnight
+        let e = end.minutesSinceMidnight
+        let t = time.minutesSinceMidnight
+        if s == e {
+            return false
+        } else if s < e {
+            return t >= s && t < e
+        } else {
+            return t >= s || t < e
+        }
+    }
+}
+
+public struct ScheduleConfig: Sendable, Hashable, Codable {
+    public var nightRange: TimeRange
+    public var targetFrameCount: Int
+    public var lightAppearanceFrame: TimeOfDay
+    public var darkAppearanceFrame: TimeOfDay
+
+    public init(
+        nightRange: TimeRange,
+        targetFrameCount: Int,
+        lightAppearanceFrame: TimeOfDay,
+        darkAppearanceFrame: TimeOfDay
+    ) {
+        self.nightRange = nightRange
+        self.targetFrameCount = targetFrameCount
+        self.lightAppearanceFrame = lightAppearanceFrame
+        self.darkAppearanceFrame = darkAppearanceFrame
+    }
+}
+
+public enum AnchorStrategy: String, Sendable, Hashable, Codable, CaseIterable {
+    case anchor = "anchor"
+    case anchorAndPrevious = "anchor_and_previous"
+}
+
+public enum ImageSizePreset: String, Sendable, Hashable, Codable, CaseIterable {
+    case k1 = "1K"
+    case k2 = "2K"
+    case k4 = "4K"
+}
+
+public struct CanvasConfig: Sendable, Hashable, Codable {
+    public var aspectRatio: String
+    public var safeAreaPreset: String
+    public var anchorStrategy: AnchorStrategy
+    public var imageSize: ImageSizePreset?
+
+    public init(
+        aspectRatio: String = "16:9",
+        safeAreaPreset: String = "macos-standard",
+        anchorStrategy: AnchorStrategy = .anchorAndPrevious,
+        imageSize: ImageSizePreset? = .k2
+    ) {
+        self.aspectRatio = aspectRatio
+        self.safeAreaPreset = safeAreaPreset
+        self.anchorStrategy = anchorStrategy
+        self.imageSize = imageSize
+    }
+}
+
+public struct StyleBible: Sendable, Hashable, Codable {
+    public var artStyle: String
+    public var lockedElements: [String]
+    public var safeAreaRule: String
+
+    public init(artStyle: String, lockedElements: [String], safeAreaRule: String) {
+        self.artStyle = artStyle
+        self.lockedElements = lockedElements
+        self.safeAreaRule = safeAreaRule
+    }
+}
+
+public enum ReferenceStrategy: String, Sendable, Hashable, Codable, CaseIterable {
+    case anchor = "anchor"
+    case anchorAndPrevious = "anchor+prev"
+}
+
+public struct KeyframeSpec: Sendable, Hashable, Codable, Identifiable {
+    public var id: String
+    public var time: TimeOfDay
+    public var light: String
+    public var action: String
+    public var reference: ReferenceStrategy
+    public var promptOverride: String?
+
+    public init(
+        id: String,
+        time: TimeOfDay,
+        light: String,
+        action: String,
+        reference: ReferenceStrategy = .anchor,
+        promptOverride: String? = nil
+    ) {
+        self.id = id
+        self.time = time
+        self.light = light
+        self.action = action
+        self.reference = reference
+        self.promptOverride = promptOverride
+    }
+}
+
+/// Optional user-supplied reference assets inside the project's `references/` directory.
+public struct ReferenceAssetsConfig: Sendable, Hashable, Codable {
+    /// Relative path inside the workspace, e.g. `references/anchor.png`.
+    public var anchorImage: String?
+    /// Optional character or style reference sheets, e.g. `references/cat_sheet.png`.
+    public var characterSheets: [String]
+
+    public init(anchorImage: String? = nil, characterSheets: [String] = []) {
+        self.anchorImage = anchorImage
+        self.characterSheets = characterSheets
+    }
+}
+
+public enum GeminiAPIStyle: String, Sendable, Hashable, Codable, CaseIterable {
+    case interactions
+    case generateContent
+}
+
+public struct ImageProviderConfig: Sendable, Hashable, Codable {
+    public var kind: String
+    public var model: String
+    public var apiStyle: GeminiAPIStyle
+    public var baseURL: String?
+
+    public init(
+        kind: String = "gemini",
+        model: String = "gemini-nano-banana-2.1",
+        apiStyle: GeminiAPIStyle = .interactions,
+        baseURL: String? = nil
+    ) {
+        self.kind = kind
+        self.model = model
+        self.apiStyle = apiStyle
+        self.baseURL = baseURL
+    }
+}
+
+public struct StorytellerConfig: Sendable, Hashable, Codable {
+    public var baseURL: String
+    public var model: String
+
+    public init(
+        baseURL: String = "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: String = "gemini-4-hydrogen"
+    ) {
+        self.baseURL = baseURL
+        self.model = model
+    }
+}
+
+/// Non-secret model preferences stored in `project.json`. API keys are NEVER stored here.
+public struct ProviderSettings: Sendable, Hashable, Codable {
+    public var imageProvider: ImageProviderConfig
+    public var storyteller: StorytellerConfig?
+
+    public init(
+        imageProvider: ImageProviderConfig = ImageProviderConfig(),
+        storyteller: StorytellerConfig? = nil
+    ) {
+        self.imageProvider = imageProvider
+        self.storyteller = storyteller
+    }
+}
+
+/// Canonical `project.json` recipe schema (v1).
+public struct Recipe: Sendable, Hashable, Codable {
+    public var schemaVersion: Int
+    public var title: String
+    public var mode: WallpaperMode
+    public var schedule: ScheduleConfig
+    public var canvas: CanvasConfig
+    public var styleBible: StyleBible
+    public var references: ReferenceAssetsConfig?
+    public var providers: ProviderSettings?
+    public var keyframes: [KeyframeSpec]
+
+    public init(
+        schemaVersion: Int = DynamicStoryCore.supportedRecipeSchemaVersion,
+        title: String,
+        mode: WallpaperMode,
+        schedule: ScheduleConfig,
+        canvas: CanvasConfig = CanvasConfig(),
+        styleBible: StyleBible,
+        references: ReferenceAssetsConfig? = nil,
+        providers: ProviderSettings? = ProviderSettings(),
+        keyframes: [KeyframeSpec]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.title = title
+        self.mode = mode
+        self.schedule = schedule
+        self.canvas = canvas
+        self.styleBible = styleBible
+        self.references = references
+        self.providers = providers
+        self.keyframes = keyframes
+    }
+
+    /// Returns a clean community-shareable copy with local reference file paths stripped.
+    public func exportSanitized() -> Recipe {
+        var copy = self
+        copy.references = nil
+        if var prov = copy.providers {
+            prov.imageProvider.baseURL = nil
+            copy.providers = prov
+        }
+        return copy
+    }
+
+    /// Generates a ready-to-edit starter template for `dsw init` and the SwiftUI app.
+    public static func defaultTemplate(title: String, mode: WallpaperMode) -> Recipe {
+        let nightStart = try! TimeOfDay(hour: 20, minute: 0)
+        let nightEnd = try! TimeOfDay(hour: 8, minute: 0)
+        let lightTime = try! TimeOfDay(hour: 13, minute: 30)
+        let darkTime = try! TimeOfDay(hour: 20, minute: 0)
+
+        switch mode {
+        case .lighting:
+            let frames = [
+                KeyframeSpec(id: "k01_morning", time: try! TimeOfDay(hour: 10, minute: 0), light: "清晨斜射暖光，空气通透微带晨雾", action: "固定构图与镜头，清晨光线柔和照亮场景", reference: .anchor),
+                KeyframeSpec(id: "k02_day", time: try! TimeOfDay(hour: 13, minute: 30), light: "正午明朗自然日光，阴影清晰短促", action: "固定构图与镜头，明亮白昼主光状态", reference: .anchor),
+                KeyframeSpec(id: "k03_evening", time: try! TimeOfDay(hour: 17, minute: 30), light: "黄昏琥珀金色余晖，拉长暖色投影", action: "固定构图与镜头，夕阳暖光照映轮廓", reference: .anchor),
+                KeyframeSpec(id: "k04_night", time: try! TimeOfDay(hour: 20, minute: 0), light: "静谧深蓝月夜，室内或远处透出微弱暖灯", action: "固定构图与镜头，宁静夜晚氛围", reference: .anchor),
+            ]
+            return Recipe(
+                title: title,
+                mode: .lighting,
+                schedule: ScheduleConfig(
+                    nightRange: TimeRange(start: nightStart, end: nightEnd),
+                    targetFrameCount: 24,
+                    lightAppearanceFrame: lightTime,
+                    darkAppearanceFrame: darkTime
+                ),
+                canvas: CanvasConfig(aspectRatio: "16:9", safeAreaPreset: "macos-standard", anchorStrategy: .anchor, imageSize: .k2),
+                styleBible: StyleBible(
+                    artStyle: "细腻电影感插画，高清晰度自然光影层次，无文字无水印",
+                    lockedElements: ["相机机位与焦段完全锁定", "建筑、地平线与所有静态物体像素级对齐", "仅允许光线色温与阴影方向随时间变化"],
+                    safeAreaRule: "主体构图位于画面中央 60% 安全区域，顶部 10% 与底部 12% 保持干净留白以避开 macOS 菜单栏与 Dock"
+                ),
+                keyframes: frames
+            )
+
+        case .comic:
+            let frames = [
+                KeyframeSpec(id: "k01", time: try! TimeOfDay(hour: 8, minute: 0), light: "清晨斜射暖光", action: "橘猫在木质窗台上伸懒腰打哈欠，窗外微风轻拂", reference: .anchor),
+                KeyframeSpec(id: "k02", time: try! TimeOfDay(hour: 10, minute: 0), light: "明亮上午阳光", action: "橘猫趴在阳光光斑里专注舔毛", reference: .anchorAndPrevious),
+                KeyframeSpec(id: "k03", time: try! TimeOfDay(hour: 12, minute: 0), light: "正午明亮日光", action: "橘猫蹲在窗边盯着窗外飞过的小鸟，尾巴轻摆", reference: .anchorAndPrevious),
+                KeyframeSpec(id: "k04", time: try! TimeOfDay(hour: 13, minute: 30), light: "温暖午后阳光", action: "橘猫蜷在窗台抱枕旁眯眼打盹", reference: .anchorAndPrevious),
+                KeyframeSpec(id: "k05", time: try! TimeOfDay(hour: 15, minute: 30), light: "柔和下午斜阳", action: "橘猫醒来轻拍窗台上的小盆栽叶片", reference: .anchorAndPrevious),
+                KeyframeSpec(id: "k06", time: try! TimeOfDay(hour: 17, minute: 30), light: "黄昏橘红色落日余晖", action: "橘猫端坐窗前静静望着金色晚霞", reference: .anchorAndPrevious),
+                KeyframeSpec(id: "k07", time: try! TimeOfDay(hour: 19, minute: 0), light: "蓝调暮色与室内暖黄台灯亮起", action: "书桌小台灯亮起，橘猫趴在窗台看远处亮灯的街道", reference: .anchorAndPrevious),
+                KeyframeSpec(id: "k08", time: try! TimeOfDay(hour: 20, minute: 0), light: "静谧月夜与柔和暖光夜灯", action: "夜色深沉，橘猫在温暖抱枕上安稳熟睡", reference: .anchorAndPrevious),
+            ]
+            return Recipe(
+                title: title,
+                mode: .comic,
+                schedule: ScheduleConfig(
+                    nightRange: TimeRange(start: nightStart, end: nightEnd),
+                    targetFrameCount: frames.count,
+                    lightAppearanceFrame: lightTime,
+                    darkAppearanceFrame: darkTime
+                ),
+                canvas: CanvasConfig(aspectRatio: "16:9", safeAreaPreset: "macos-standard", anchorStrategy: .anchorAndPrevious, imageSize: .k2),
+                styleBible: StyleBible(
+                    artStyle: "温暖日系水彩插画，细腻纸张纹理，柔和轮廓线，无文字无对话框",
+                    lockedElements: ["木质窗框与室内固定机位透视保持一致", "橘猫毛色花纹与体型特征保持一致", "窗台绿植与抱枕位置固定"],
+                    safeAreaRule: "主体角色与核心道具位于画面中央偏下 60% 安全区域，顶部 10% 与底部 12% 留白以避开 macOS 菜单栏与 Dock，左右各留 6% 兼顾 16:10 裁切"
+                ),
+                keyframes: frames
+            )
+        }
+    }
+}
+
+public enum RecipeError: Error, LocalizedError, Sendable {
+    case invalidTimeFormat(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidTimeFormat(let raw):
+            return "Invalid time format '\(raw)'. Expected 24-hour HH:MM (00:00 to 23:59)."
+        }
+    }
+}

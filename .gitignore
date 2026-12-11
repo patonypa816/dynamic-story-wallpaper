@@ -40,7 +40,7 @@ secrets/
 # Generated wallpaper outputs & large local workspaces
 *.heic
 *.heif
-output/
-outputs/
-workspace/
-tmp/
+/output/
+/outputs/
+/workspace/
+/tmp/
