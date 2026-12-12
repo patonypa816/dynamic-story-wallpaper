@@ -242,7 +242,8 @@ public struct ProjectWorkspace: Sendable, Hashable {
         return "references/\(filename)"
     }
 
-    /// Resolves the anchor image URL: prefers `references.anchorImage`, then falls back to the first keyframe in `frames/`.
+    /// Resolves the anchor image URL: prefers `references.anchorImage`, then `keyframes.first`,
+    /// and finally falls back to the earliest existing frame in `frames/` so users can draw any moment first.
     public func resolveAnchorImageURL(for recipe: Recipe) -> URL? {
         if let rel = recipe.references?.anchorImage, !rel.isEmpty {
             let url = resolveRelativePath(rel)
@@ -250,8 +251,13 @@ public struct ProjectWorkspace: Sendable, Hashable {
                 return url
             }
         }
-        if let firstID = recipe.keyframes.first?.id {
-            return resolveFrameURL(for: firstID)
+        if let firstID = recipe.keyframes.first?.id, let url = resolveFrameURL(for: firstID) {
+            return url
+        }
+        for kf in recipe.keyframes.sorted(by: { $0.time < $1.time }) {
+            if let url = resolveFrameURL(for: kf.id) {
+                return url
+            }
         }
         return nil
     }

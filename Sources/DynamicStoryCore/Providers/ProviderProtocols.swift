@@ -308,8 +308,11 @@ public enum GenerationOrchestrator {
 
             let generated: GeneratedImage
             let operationMode: String
+            let existingAnchorURL = userAnchorURL ?? workspace.resolveAnchorImageURL(for: recipe)
+            let currentFrameURL = workspace.resolveFrameURL(for: kf.id)
+            let isRedrawingSelfAsOnlyAnchor = (userAnchorURL == nil && existingAnchorURL != nil && existingAnchorURL == currentFrameURL)
 
-            if isAnchorFrame && userAnchorURL == nil {
+            if existingAnchorURL == nil || isRedrawingSelfAsOnlyAnchor {
                 let prompt = PromptComposer.compose(recipe: recipe, keyframe: kf, isAnchor: true)
                 generated = try await provider.generateAnchor(AnchorGenerationRequest(
                     prompt: prompt,
@@ -319,7 +322,7 @@ public enum GenerationOrchestrator {
                 ))
                 operationMode = "anchor"
             } else {
-                guard let anchorURL = userAnchorURL ?? workspace.resolveAnchorImageURL(for: recipe) else {
+                guard let anchorURL = existingAnchorURL else {
                     throw WorkspaceError.frameNotFound(firstID ?? "anchor")
                 }
                 let anchorInput = try ReferenceImageInput.fromFile(url: anchorURL, label: "anchor")

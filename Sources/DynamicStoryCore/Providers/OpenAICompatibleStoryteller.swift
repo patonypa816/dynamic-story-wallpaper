@@ -37,7 +37,8 @@ public struct OpenAICompatibleStoryteller: StorytellerProvider {
         - schedule: { nightRange: { start: "\(request.nightStart.formatted)", end: "\(request.nightEnd.formatted)" }, targetFrameCount: \(request.mode == .comic ? request.frameCount : 24), lightAppearanceFrame: "13:30", darkAppearanceFrame: "\(request.nightStart.formatted)" }
         - canvas: { aspectRatio: "16:9", safeAreaPreset: "macos-standard", anchorStrategy: "\(request.mode == .comic ? "anchor_and_previous" : "anchor")", imageSize: "2K" }
         - styleBible: { artStyle, lockedElements (array of strings), safeAreaRule }
-        - keyframes: exactly \(request.frameCount) objects, each with unique ASCII id ("k01", "k02", ...), unique HH:MM time, light, action, and reference ("anchor" or "anchor+prev").
+        - keyframes: exactly \(request.frameCount) objects, each with unique ASCII id ("k01", "k02", ...), unique HH:MM time sorted chronologically from earliest to latest, light, action, and reference ("anchor" or "anchor+prev").
+        Language rule: Match the language of the user's idea for title, artStyle, lockedElements, safeAreaRule, light, and action (e.g., if the user writes in Simplified Chinese, write all descriptive text in natural Simplified Chinese).
         Every keyframe MUST keep key subjects within the central safe area (avoid top 10% menu bar, bottom 12% Dock, and outer 5% left/right 16:10 crop zone).
         """
 

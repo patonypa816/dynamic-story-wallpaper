@@ -302,3 +302,47 @@ func credentialValidatorParsesAvailableModels() async throws {
     #expect(storyRes.state == .valid)
     #expect(storyRes.availableModels.map(\.id) == ["gemini-4-hydrogen", "gpt-4o"])
 }
+
+@Test("GenerationOrchestrator allows drawing any non-k01 frame first as anchor and edits remaining frames from it")
+func orchestratorAllowsAnyFrameFirstAsAnchor() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsw-any-first-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let ws = try ProjectWorkspace.initialize(at: dir, title: "Black Cat", mode: .comic)
+    let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x01])
+    let provider = MockAnchorTrackingImageProvider(payload: fakePNG)
+
+    // Draw k08 first when frames/ is completely empty (e.g. 03:00 sorted first in sidebar)
+    let firstRec = try await GenerationOrchestrator.generate(
+        workspace: ws,
+        provider: provider,
+        targetFrameID: "k08",
+        anchorOnly: true
+    )
+    #expect(firstRec.count == 1)
+    #expect(firstRec[0].frameID == "k08")
+    #expect(firstRec[0].mode == "anchor")
+
+    // Now generate remaining frames with skipExisting: true; k01 must edit from k08 (not fail or re-anchor!)
+    let rest = try await GenerationOrchestrator.generate(
+        workspace: ws,
+        provider: provider,
+        skipExisting: true
+    )
+    #expect(rest.count == 7)
+    #expect(!rest.contains(where: { $0.frameID == "k08" }))
+    #expect(rest.allSatisfy { $0.mode.hasPrefix("edit_from_") })
+}
+
+private struct MockAnchorTrackingImageProvider: ImageEditProvider {
+    let identifier = "mock-tracking"
+    let payload: Data
+
+    func generateAnchor(_ request: AnchorGenerationRequest) async throws -> GeneratedImage {
+        GeneratedImage(data: payload, mimeType: "image/png")
+    }
+
+    func editFrame(_ request: FrameEditRequest) async throws -> GeneratedImage {
+        GeneratedImage(data: payload, mimeType: "image/png")
+    }
+}

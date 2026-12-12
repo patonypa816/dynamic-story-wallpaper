@@ -342,9 +342,13 @@ struct ContentView: View {
                         .padding(.horizontal, 4)
                         .padding(.vertical, 2)
                     } else if store.missingFrameCount > 0 {
-                        let hasAnchor = store.frameImages[frames.first?.id ?? ""] != nil || store.recipe?.references?.anchorImage != nil
+                        let hasAnchor = !store.frameImages.isEmpty || store.recipe?.references?.anchorImage != nil
                         Button {
-                            store.generateFrames(anchorOnly: !hasAnchor, skipExisting: hasAnchor)
+                            store.generateFrames(
+                                targetFrameID: hasAnchor ? nil : (store.selectedFrameID ?? frames.first?.id),
+                                anchorOnly: !hasAnchor,
+                                skipExisting: hasAnchor
+                            )
                         } label: {
                             Label(
                                 hasAnchor
@@ -815,7 +819,10 @@ struct ContentView: View {
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .padding(12)
         } else {
-            emptyFrameOnboarding(for: activeFrame, isFirstFrame: activeFrame?.id == recipe.keyframes.first?.id)
+            emptyFrameOnboarding(
+                for: activeFrame,
+                isFirstFrame: store.frameImages.isEmpty && store.recipe?.references?.anchorImage == nil
+            )
         }
     }
 
@@ -845,7 +852,7 @@ struct ContentView: View {
             if let id = frame?.id {
                 HStack(spacing: 12) {
                     Button {
-                        store.generateFrames(targetFrameID: isFirstFrame ? nil : id, anchorOnly: isFirstFrame)
+                        store.generateFrames(targetFrameID: id, anchorOnly: isFirstFrame)
                     } label: {
                         Label(
                             isFirstFrame ? store.t("AI 试画第一张底图", "Draw Anchor with AI") : store.t("AI 画出这一张", "Draw This Moment"),
