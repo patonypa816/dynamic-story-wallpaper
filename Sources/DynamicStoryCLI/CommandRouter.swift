@@ -377,7 +377,7 @@ enum CommandRouter {
             throw CLIFailure(
                 code: "MISSING_ARGUMENT",
                 message: "Project directory path is required.",
-                hint: "Usage: dsw storyboard <project-dir> --idea \"<idea>\" [--mode comic] [--frames 12] [--json]"
+                hint: "Usage: dsw storyboard <project-dir> --idea \"<idea>\" [--mode comic] [--frames 12] [--draft-only] [--json]"
             )
         }
         guard let idea = parsed.option("--idea"), !idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -390,8 +390,13 @@ enum CommandRouter {
 
         let ws = try ProjectWorkspace.open(at: URL(fileURLWithPath: dirPath))
         let existing = try ws.loadRecipe()
-        let mode = parsed.option("--mode").flatMap(WallpaperMode.init(rawValue:)) ?? existing.mode
+        guard let mode = WallpaperMode(rawValue: parsed.option("--mode") ?? existing.mode.rawValue) else {
+            throw CLIFailure(code: "INVALID_MODE", message: "Use --mode comic or --mode lighting.")
+        }
         let frames = parsed.option("--frames").flatMap(Int.init)
+        if parsed.option("--frames") != nil, frames == nil {
+            throw CLIFailure(code: "INVALID_FRAME_COUNT", message: "Provide an integer for --frames.")
+        }
         let baseURL = parsed.option("--base-url")
             ?? existing.providers?.storyteller?.baseURL
             ?? "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -410,8 +415,25 @@ enum CommandRouter {
         ))
         draft.providers = existing.providers
         draft.references = existing.references
-        try ws.saveRecipe(draft)
+        draft.schedule.driver = existing.schedule.driver
+        draft.canvas.imageSize = existing.canvas.imageSize
         let validation = RecipeValidator.validate(draft, workspace: ws)
+        guard validation.isValid else { throw HEICError.invalidRecipe(validation.issues) }
+        if parsed.hasFlag("--draft-only") {
+            struct Preview: Encodable, Sendable {
+                let draft: Recipe
+                let validation: ValidationReport
+            }
+            CLIOutput.emitSuccess(command: "storyboard", payload: Preview(draft: draft, validation: validation), asJSON: parsed.asJSON) {
+                let scenes = draft.keyframes.map { "\($0.time.formatted)  \($0.light)  \($0.action)" }
+                return (["Draft only · \(draft.title)", draft.styleBible.artStyle] + scenes).joined(separator: "\n")
+            }
+            return
+        }
+        guard try ws.loadRecipe() == existing else {
+            throw CLIFailure(code: "STORYBOARD_CHANGED", message: "Project changed while drafting. Review changes and retry.")
+        }
+        try ws.saveRecipe(draft)
 
         struct StoryboardPayload: Codable, Sendable {
             let recipePath: String
@@ -784,7 +806,7 @@ enum CommandRouter {
           dsw init <dir> --mode <lighting|comic> [--title <name>] [--overwrite] [--json]
           dsw validate <project-dir|project.json> [--json]
           dsw auth <status|set|delete> [gemini|storyteller|openai] [--from-stdin] [--json]
-          dsw storyboard <project-dir> --idea "<prompt>" [--mode <lighting|comic>] [--frames <N>] [--json]
+          dsw storyboard <project-dir> --idea "<prompt>" [--mode <lighting|comic>] [--frames <N>] [--draft-only] [--json]
           dsw generate <project-dir> [--anchor-only | --frame <id> | --regenerate-all] [--model <id>] [--api-style <interactions|generateContent>] [--size <1K|2K|4K>] [--json]
           dsw qa <project-dir> [--auto-align] [--json]
           dsw preview <project-dir> [--contact-sheet] [--safe-area] [--frame <id>] [-o <path.png>] [--json]

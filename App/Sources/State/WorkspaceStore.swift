@@ -109,6 +109,11 @@ final class WorkspaceStore {
     var inspectorTab: InspectorTab = .frame
     var selectedSettingsTab: SettingsTab = .general
     var showInspector: Bool = true
+    var creationSession: CreationSession?
+    var generationReview: GenerationReview?
+    var showContinuityReview = false
+    var reviewAfterDismiss: String?
+    private var generationID: UUID?
     var showExportSheet: Bool = false
     var showConfirmLeaveWhileGenerating: Bool = false
     var hasUnsavedChanges: Bool = false
@@ -713,13 +718,14 @@ final class WorkspaceStore {
         panel.title = role == .anchor
             ? t("选择一张照片作为起始底图", "Choose a Photo as Your Starting Anchor")
             : t("选择角色或画风参考图", "Choose a Character or Style Reference")
-        panel.allowedContentTypes = [.png, .jpeg, .heic, .webP]
+        panel.allowedContentTypes = role == .anchor ? [.png, .jpeg, .heic, .webP] : [.png, .jpeg]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let rel = try ws.importReferenceImage(from: url, role: role)
+            let name = role == .anchor ? "anchor-\(UUID().uuidString).\(url.pathExtension)" : "character-\(UUID().uuidString)"
+            let rel = try ws.importReferenceImage(from: url, role: role, preferredName: name)
             var refs = current.references ?? ReferenceAssetsConfig()
             switch role {
             case .anchor:
@@ -838,99 +844,118 @@ final class WorkspaceStore {
 
     // MARK: - Async Core Operations
 
-    func runStoryboardGeneration(idea: String, frameCount: Int) {
-        guard let ws = workspace, let current = recipe else { return }
-        saveCurrentRecipe(silent: true)
-        isBusy = true
-        busyMessage = t("编剧正在构思全天分镜...", "Drafting your 24-hour storyboard...")
+    var canStartCreation: Bool {
+        !isBusy && !isGeneratingFrames && !showExportSheet && !showContinuityReview
+            && creationSession == nil && generationReview == nil
+    }
+
+    func startCreation(idea: String = "") {
+        guard canStartCreation, !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
+        stopTimelinePlayback()
         errorMessage = nil
+        creationSession = CreationSession(source: workspace, recipe: recipe, idea: idea)
+    }
 
-        let chosenBaseURL = storytellerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? (current.providers?.storyteller?.baseURL ?? StorytellerPreset.gemini.defaultBaseURL)
-            : storytellerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let chosenModel = storytellerModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? (current.providers?.storyteller?.model ?? StorytellerPreset.gemini.defaultModel)
-            : storytellerModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func setting(_ value: String, fallback: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
 
-        Task {
-            do {
-                let apiKey = try CredentialResolver(store: keychainStore).resolve(for: .storyteller)
-                let provider = OpenAICompatibleStoryteller(apiKey: apiKey, baseURL: chosenBaseURL, model: chosenModel)
-                var draft = try await provider.generateRecipeDraft(StoryboardRequest(
-                    idea: idea,
-                    mode: current.mode,
-                    frameCount: frameCount,
-                    nightStart: current.schedule.nightRange.start,
-                    nightEnd: current.schedule.nightRange.end
-                ))
-                draft.schedule.driver = current.schedule.driver
-                draft.providers = current.providers
-                draft.references = current.references
-                try ws.saveRecipe(draft)
-                self.recipe = draft
-                self.hasUnsavedChanges = false
-                if let first = draft.keyframes.sorted(by: { $0.time < $1.time }).first {
-                    self.selectFrame(first)
-                }
-                self.reloadFromDisk()
-                self.showToast(self.t("已生成 \(draft.keyframes.count) 幕分镜方案", "Drafted \(draft.keyframes.count) storyboard scenes"))
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
-            self.isBusy = false
-            self.busyMessage = ""
+    var effectiveStorytellerModel: String { setting(storytellerModel, fallback: storytellerPreset.defaultModel) }
+    var effectiveStorytellerURL: String { setting(storytellerBaseURL, fallback: storytellerPreset.defaultBaseURL) }
+    var effectiveImageModel: String { setting(imageModel, fallback: imagePreset.defaultModel) }
+    var effectiveImageBaseURL: String { setting(imageBaseURL, fallback: imagePreset.defaultBaseURL) }
+
+    var storytellerCredentialReady: Bool {
+        !effectiveStorytellerURL.isEmpty && !effectiveStorytellerModel.isEmpty
+            && credentialStatuses.contains { $0.account == .storyteller && $0.configured }
+    }
+
+    var imageCredentialReady: Bool {
+        !effectiveImageBaseURL.isEmpty && !effectiveImageModel.isEmpty
+            && credentialStatuses.contains { $0.account == imagePreset.credentialAccount && $0.configured }
+    }
+
+    func storytellerProvider() throws -> OpenAICompatibleStoryteller {
+        guard storytellerCredentialReady else {
+            throw ProviderError.invalidEndpoint(t("请先设置编剧模型与密钥。", "Set up the storyteller model and key first."))
         }
+        let key = try CredentialResolver(store: keychainStore).resolve(for: .storyteller)
+        return OpenAICompatibleStoryteller(apiKey: key, baseURL: effectiveStorytellerURL, model: effectiveStorytellerModel)
+    }
+
+    func presentQueuedReview() {
+        guard let id = reviewAfterDismiss else { return }
+        reviewAfterDismiss = nil
+        generateFrames(targetFrameID: id)
     }
 
     func cancelGeneration() {
         generationTask?.cancel()
-        generationTask = nil
-        isGeneratingFrames = false
-        activeGenerationFrameID = nil
-        queuedGenerationFrameIDs.removeAll()
+        finishGeneration()
         showToast(t("已停止绘制，已完成画面均已保留", "Generation stopped — completed frames kept"))
     }
 
-    func generateFrames(
-        targetFrameID: String? = nil,
-        anchorOnly: Bool = false,
-        skipExisting: Bool = true
-    ) {
-        guard let ws = workspace, let current = recipe, !isGeneratingFrames, !isBusy,
-              saveCurrentRecipe(silent: true) else { return }
+    /// All drawing entry points stop here until the user reviews the exact scope.
+    func generateFrames(targetFrameID: String? = nil) {
+        guard let ws = workspace, let current = recipe, canStartCreation,
+              !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
+        stopTimelinePlayback()
         errorMessage = nil
-
-        // Determine exact frames queued up-front so sidebar/canvas can show local shimmer immediately.
-        let plannedFrames: [KeyframeSpec]
-        if let targetFrameID {
-            plannedFrames = current.keyframes.filter { $0.id == targetFrameID }
-        } else if anchorOnly {
-            plannedFrames = current.keyframes.first.map { [$0] } ?? []
-        } else if skipExisting {
-            plannedFrames = current.keyframes.filter { ws.resolveFrameURL(for: $0.id) == nil }
-        } else {
-            plannedFrames = current.keyframes
+        guard (try? ws.loadRecipe()) == current else {
+            errorMessage = t("磁盘上的分镜已变化，请刷新后重试。", "Storyboard changed on disk. Reload and retry.")
+            return
         }
+        let report = RecipeValidator.validate(current, workspace: ws)
+        if let issue = report.issues.first(where: {
+            $0.severity == .error || ["MISSING_ANCHOR_REFERENCE", "MISSING_CHARACTER_SHEET"].contains($0.code)
+        }) {
+            errorMessage = issue.message
+            return
+        }
+        let hasFrame = ws.resolveAnchorFrameID(for: current) != nil
+        let single = targetFrameID ?? (hasFrame ? nil : selectedFrameID ?? current.keyframes.first?.id)
+        let ids = current.keyframes.filter { frame in
+            if let single { return frame.id == single }
+            return ws.resolveFrameURL(for: frame.id) == nil
+        }.map(\.id)
+        guard !ids.isEmpty, hasFrame || single != nil else {
+            showToast(t("无需补画，请检查项目中的画面。", "No missing frames. Check the project images."))
+            return
+        }
+        if let frame = current.keyframes.first(where: { $0.id == single }) { selectFrame(frame) }
+        generationReview = GenerationReview(
+            workspace: ws, recipe: current, frameIDs: ids, isBatch: single == nil,
+            anchorURL: ws.resolveAnchorImageURL(for: current), targetURL: single.flatMap { ws.resolveFrameURL(for: $0) }
+        )
+    }
 
-        guard !plannedFrames.isEmpty else {
-            showToast(t("所有画面均已存在，无需重复绘制", "All frames already exist"))
+    func confirmGeneration(_ review: GenerationReview, instruction: String = "") {
+        guard generationReview?.id == review.id, imageCredentialReady, !isGeneratingFrames, !isBusy else { return }
+        generationReview = nil
+        let ws = review.workspace
+        let current = review.recipe
+        let targetFrameID = review.isBatch ? nil : review.frameIDs.first
+        guard workspace == ws, recipe == current, (try? ws.loadRecipe()) == current,
+              review.anchorURL == ws.resolveAnchorImageURL(for: current),
+              review.targetURL == targetFrameID.flatMap({ ws.resolveFrameURL(for: $0) }),
+              !review.isBatch || ws.resolveAnchorFrameID(for: current) != nil else {
+            errorMessage = t("项目已变化，请刷新后重新确认。", "The project changed. Reload and review again.")
             return
         }
 
         lastPackResult = nil
+        qaReport = nil
         isGeneratingFrames = true
+        generationID = review.id
         generationCompletedCount = 0
-        generationTotalCount = plannedFrames.count
-        activeGenerationFrameID = plannedFrames.first?.id
-        queuedGenerationFrameIDs = Set(plannedFrames.map(\.id))
+        generationTotalCount = review.frameIDs.count
+        activeGenerationFrameID = review.frameIDs.first
+        queuedGenerationFrameIDs = Set(review.frameIDs)
 
         let selectedPreset = imagePreset
-        let chosenModel = imageModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? (current.providers?.imageProvider.model ?? selectedPreset.defaultModel)
-            : imageModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let chosenBaseURL = imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? (current.providers?.imageProvider.baseURL ?? selectedPreset.defaultBaseURL)
-            : imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenModel = effectiveImageModel
+        let chosenBaseURL = effectiveImageBaseURL
         let chosenGeminiStyle = imageGeminiAPIStyle
 
         generationTask = Task {
@@ -971,37 +996,50 @@ final class WorkspaceStore {
                     workspace: ws,
                     provider: provider,
                     targetFrameID: targetFrameID,
-                    anchorOnly: anchorOnly,
-                    skipExisting: skipExisting,
+                    approvedFrameIDs: review.frameIDs,
+                    approvedRecipe: current,
+                    redrawInstruction: review.targetURL == nil ? nil : instruction,
                     onProgress: { _, _, frameID in
                         Task { @MainActor in
+                            guard self.generationID == review.id, self.workspace == ws else { return }
                             self.activeGenerationFrameID = frameID
                         }
                     },
                     onFrameCompleted: { record in
                         Task { @MainActor in
+                            guard self.generationID == review.id, self.workspace == ws else { return }
                             self.generationCompletedCount += 1
                             self.queuedGenerationFrameIDs.remove(record.frameID)
                             self.refreshSingleFrameAsset(frameID: record.frameID, workspace: ws)
                         }
                     }
                 )
-                self.reloadFromDisk()
-                if !Task.isCancelled {
-                    self.showToast(self.t("已完成 \(records.count) 张画面绘制", "Finished drawing \(records.count) frame(s)"))
+                guard !Task.isCancelled, generationID == review.id else { return }
+                finishGeneration()
+                guard workspace == ws else { return }
+                reloadFromDisk()
+                if !records.isEmpty, missingFrameCount == 0 {
+                    runQA(autoAlign: false, reviewWhenDone: review.isBatch)
+                } else if !records.isEmpty {
+                    showToast(t("请检查画面，满意后可补齐剩余 \(missingFrameCount) 张。",
+                                "Review the image before drawing the remaining \(missingFrameCount)."))
                 }
-            } catch is CancellationError {
-                // Already handled smoothly in cancelGeneration()
             } catch {
-                if !Task.isCancelled {
-                    self.errorMessage = error.localizedDescription
-                }
+                guard !Task.isCancelled, generationID == review.id else { return }
+                finishGeneration()
+                guard workspace == ws else { return }
+                reloadFromDisk()
+                errorMessage = error.localizedDescription
             }
-            self.isGeneratingFrames = false
-            self.activeGenerationFrameID = nil
-            self.queuedGenerationFrameIDs.removeAll()
-            self.generationTask = nil
         }
+    }
+
+    private func finishGeneration() {
+        generationID = nil
+        isGeneratingFrames = false
+        activeGenerationFrameID = nil
+        queuedGenerationFrameIDs.removeAll()
+        generationTask = nil
     }
 
     private func refreshSingleFrameAsset(frameID: String, workspace ws: ProjectWorkspace) {
@@ -1029,12 +1067,14 @@ final class WorkspaceStore {
         }
     }
 
-    func runQA(autoAlign: Bool) {
+    func runQA(autoAlign: Bool, reviewWhenDone: Bool = false) {
         guard let ws = workspace, !isGeneratingFrames, !isBusy else { return }
         lastPackResult = nil
-        guard saveCurrentRecipe(silent: true) else { return }
+        guard !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
         isBusy = true
-        busyMessage = autoAlign
+        busyMessage = recipe?.mode == .comic
+            ? t("正在检查画面尺寸…", "Checking image dimensions…")
+            : autoAlign
             ? t("正在检查并自动对齐微小偏移...", "Checking & auto-aligning frames...")
             : t("正在检查画面是否对齐...", "Checking frame alignment...")
         errorMessage = nil
@@ -1048,18 +1088,24 @@ final class WorkspaceStore {
                     try? data.write(to: ws.previewsDirectory.appendingPathComponent("qa-report.json"), options: .atomic)
                 }
                 await MainActor.run {
-                    self.qaReport = report
+                    self.isBusy = false
+                    self.busyMessage = ""
+                    guard self.workspace == ws else { return }
                     self.reloadFromDisk()
+                    self.qaReport = report
                     if report.passed {
-                        self.showToast(self.t("全部 \(report.frames.count) 张画面检查通过，可以放心导出", "All \(report.frames.count) frames look great and ready to export"))
+                        self.showToast(self.recipe?.mode == .comic
+                            ? self.t("画面尺寸一致，请审片确认角色与场景。", "Sizes match. Review character and scene continuity.")
+                            : self.t("画面对齐检查通过。", "Alignment check passed."))
                     } else {
                         self.showToast(self.t(
                             "检查发现：\(report.needsAutoAlignCount) 张可自动对齐，\(report.rejectedCount) 张建议重画，\(report.missingCount) 张未生成",
                             "Found: \(report.needsAutoAlignCount) auto-alignable, \(report.rejectedCount) need redraw, \(report.missingCount) missing"
                         ))
                     }
-                    self.isBusy = false
-                    self.busyMessage = ""
+                    if reviewWhenDone && !self.showExportSheet {
+                        self.showContinuityReview = true
+                    }
                 }
             } catch {
                 await MainActor.run {

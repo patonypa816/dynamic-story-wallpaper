@@ -105,6 +105,8 @@
       "required": ["artStyle", "lockedElements", "safeAreaRule"],
       "properties": {
         "artStyle": { "type": "string" },
+        "characterGuide": { "type": ["string", "null"], "description": "Persistent character or subject traits shared by generated frames." },
+        "sceneGuide": { "type": ["string", "null"], "description": "Shared setting, camera position and layout." },
         "lockedElements": {
           "type": "array",
           "items": { "type": "string" }

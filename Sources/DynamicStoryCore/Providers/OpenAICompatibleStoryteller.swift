@@ -21,34 +21,121 @@ public struct OpenAICompatibleStoryteller: StorytellerProvider {
         self.transport = transport
     }
 
+    public func generateDirections(_ request: StoryboardRequest) async throws -> [CreativeDirection] {
+        let systemPrompt = """
+        You are a creative director for 24-hour macOS dynamic wallpapers. The user message is JSON containing the user's idea.
+        Return only a JSON object with a "directions" array of exactly three distinct text-only creative directions for \(request.mode.rawValue) mode.
+        Each direction must contain five nonempty strings: title (short), summary (one or two sentences about the concept and how the day unfolds), artStyle (medium, palette, and visual texture), characterGuide (subjects' persistent visual details, or clearly state that the scene is unpopulated), and sceneGuide (setting, geometry, signature props, and camera framing to keep consistent).
+        Make each title, summary, and approach distinct. Develop the user's idea through different visual or narrative approaches, not rephrasings of the same concept.
+        Match the language of the user's idea in all five fields. Use the same script where applicable.
+        \(modeRule(for: request.mode))
+        Design a 16:9 desktop composition. \(PromptComposer.macOSSafeAreaRule)
+        Do not generate images, storyboard panels, technical configuration, or file paths.
+        """
+        let content = try await completeJSON(
+            systemPrompt: systemPrompt,
+            brief: CreativeBrief(idea: request.idea, direction: nil)
+        )
+        guard let response = try? JSONDecoder().decode(DirectionsResponse.self, from: content),
+              response.directions.count == 3,
+              response.directions.allSatisfy(\.hasCompleteText),
+              Set(response.directions.map { normalizedText($0.title) }).count == 3,
+              Set(response.directions.map { normalizedText($0.summary) }).count == 3 else {
+            throw ProviderError.invalidResponse("Expected three distinct creative directions with a title, summary, art style, character guide, and scene guide.")
+        }
+        return response.directions
+    }
+
     public func generateRecipeDraft(_ request: StoryboardRequest) async throws -> Recipe {
+        let minimumFrames = request.mode == .lighting ? 2 : 1
+        guard (minimumFrames...1440).contains(request.frameCount) else {
+            throw ProviderError.invalidResponse("Storyboard requests for \(request.mode.rawValue) mode need between \(minimumFrames) and 1440 frames.")
+        }
+        if let direction = request.direction, !direction.hasCompleteText {
+            throw ProviderError.invalidResponse("The chosen creative direction is incomplete.")
+        }
+        let countRule = request.requiresExactFrameCount ? "exactly \(request.frameCount)" : "about \(request.frameCount)"
+        let referenceRule = request.direction == nil ? ", and optionally a reference strategy (\"anchor\" or \"anchor+prev\")" : ""
+        let systemPrompt = """
+        You are a storyboard director for 24-hour macOS dynamic wallpapers. The user message is JSON containing the original idea and, when selected, a creative direction.
+        Return only a JSON object with these fields:
+        - schemaVersion: 1
+        - title: concise project title
+        - mode: "\(request.mode.rawValue)"
+        - styleBible: { artStyle, lockedElements (array of strings), safeAreaRule, characterGuide, sceneGuide }, with each guide describing consistent visual details
+        - keyframes: \(countRule) objects, each with a unique ASCII id ("k01", "k02", ...), a unique HH:MM time, a light description, and an action description\(referenceRule). Sort from earliest to latest. Make frames cover both daylight and the night interval of \(request.nightStart.formatted) to \(request.nightEnd.formatted).
+        When a direction was selected, follow its summary and treat its artStyle, characterGuide, and sceneGuide as locked. Keep those details consistent in every frame, including supporting props in lockedElements.
+        Match the language of the user's idea in all descriptive text. Use the same script where applicable.
+        \(modeRule(for: request.mode))
+        Compose every frame for 16:9. \(PromptComposer.macOSSafeAreaRule) Describe scene-specific negative space in safeAreaRule.
+        Do not include file paths, reference assets, provider settings, credentials, endpoints, or promptOverride fields.
+        """
+        let content = try await completeJSON(
+            systemPrompt: systemPrompt,
+            brief: CreativeBrief(idea: request.idea, direction: request.direction)
+        )
+        guard let storyboard = try? JSONDecoder().decode(StoryboardResponse.self, from: content),
+              storyboard.schemaVersion == DynamicStoryCore.supportedRecipeSchemaVersion,
+              storyboard.mode == request.mode,
+              (minimumFrames...1440).contains(storyboard.keyframes.count),
+              !request.requiresExactFrameCount || storyboard.keyframes.count == request.frameCount,
+              !normalizedText(storyboard.title).isEmpty,
+              !normalizedText(storyboard.styleBible.artStyle).isEmpty,
+              !normalizedText(storyboard.styleBible.safeAreaRule).isEmpty else {
+            throw ProviderError.invalidResponse("Storyboard fields, mode, or frame count do not match the request.")
+        }
+
+        let keyframes = storyboard.keyframes.sorted { $0.time < $1.time }.enumerated().map { index, frame in
+            let defaultReference: ReferenceStrategy = request.mode == .comic && index > 0 ? .anchorAndPrevious : .anchor
+            return KeyframeSpec(
+                id: frame.id,
+                time: frame.time,
+                light: frame.light,
+                action: frame.action,
+                reference: request.direction == nil ? frame.reference ?? defaultReference : defaultReference
+            )
+        }
+        var styleBible = storyboard.styleBible
+        if let direction = request.direction {
+            styleBible.artStyle = direction.artStyle
+            styleBible.characterGuide = direction.characterGuide
+            styleBible.sceneGuide = direction.sceneGuide
+        }
+        let recipe = Recipe(
+            title: storyboard.title,
+            mode: request.mode,
+            schedule: ScheduleConfig(
+                nightRange: TimeRange(start: request.nightStart, end: request.nightEnd),
+                targetFrameCount: request.mode == .lighting ? max(24, keyframes.count) : keyframes.count,
+                lightAppearanceFrame: TimeOfDay(minutesSinceMidnight: 810),
+                darkAppearanceFrame: request.nightStart
+            ),
+            canvas: CanvasConfig(anchorStrategy: request.mode == .comic ? .anchorAndPrevious : .anchor),
+            styleBible: styleBible,
+            providers: nil,
+            keyframes: keyframes
+        )
+        guard RecipeValidator.validate(recipe).isValid,
+              Set(keyframes.map { $0.id.lowercased() }).count == keyframes.count,
+              keyframes.allSatisfy({ !normalizedText($0.light).isEmpty || !normalizedText($0.action).isEmpty }) else {
+            throw ProviderError.invalidResponse("Storyboard has invalid or duplicated frame IDs, times, or descriptions.")
+        }
+        return recipe
+    }
+
+    private func completeJSON(systemPrompt: String, brief: CreativeBrief) async throws -> Data {
         let urlString = "\(baseURL)/chat/completions"
         guard let url = URL(string: urlString) else {
             throw ProviderError.invalidEndpoint(urlString)
         }
-
-        let systemPrompt = """
-        You are a storyboard director for macOS 24-hour dynamic wallpapers (`dynamic-story-wallpaper`).
-        Output ONLY a valid JSON object matching Recipe schema v1 with NO markdown fences and NO commentary.
-        Required fields:
-        - schemaVersion: 1
-        - title: concise project title
-        - mode: "\(request.mode.rawValue)"
-        - schedule: { nightRange: { start: "\(request.nightStart.formatted)", end: "\(request.nightEnd.formatted)" }, targetFrameCount: \(request.mode == .comic ? request.frameCount : 24), lightAppearanceFrame: "13:30", darkAppearanceFrame: "\(request.nightStart.formatted)" }
-        - canvas: { aspectRatio: "16:9", safeAreaPreset: "macos-standard", anchorStrategy: "\(request.mode == .comic ? "anchor_and_previous" : "anchor")", imageSize: "2K" }
-        - styleBible: { artStyle, lockedElements (array of strings), safeAreaRule }
-        - keyframes: exactly \(request.frameCount) objects, each with unique ASCII id ("k01", "k02", ...), unique HH:MM time sorted chronologically from earliest to latest, light, action, and reference ("anchor" or "anchor+prev").
-        Language rule: Match the language of the user's idea for title, artStyle, lockedElements, safeAreaRule, light, and action (e.g., if the user writes in Simplified Chinese, write all descriptive text in natural Simplified Chinese).
-        Every keyframe MUST keep key subjects within the central safe area (avoid top 10% menu bar, bottom 12% Dock, and outer 5% left/right 16:10 crop zone).
-        """
-
+        let userMessage = String(decoding: try JSONEncoder().encode(brief), as: UTF8.self)
         let payload: [String: Any] = [
             "model": model,
             "temperature": 0.4,
             "response_format": ["type": "json_object"],
             "messages": [
                 ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": "Create a \(request.mode.rawValue) 24-hour dynamic wallpaper recipe for: \(request.idea)"],
+                ["role": "user", "content": userMessage],
             ],
         ]
 
@@ -69,7 +156,7 @@ public struct OpenAICompatibleStoryteller: StorytellerProvider {
             )
         }
 
-        guard let root = try JSONSerialization.jsonObject(with: resp.body) as? [String: Any],
+        guard let root = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any],
               let choices = root["choices"] as? [[String: Any]],
               let first = choices.first,
               let message = first["message"] as? [String: Any],
@@ -77,13 +164,16 @@ public struct OpenAICompatibleStoryteller: StorytellerProvider {
             throw ProviderError.invalidResponse("Missing choices[0].message.content in storyteller response.")
         }
 
-        let cleanedJSON = stripMarkdownFence(content)
-        guard let jsonData = cleanedJSON.data(using: .utf8) else {
-            throw ProviderError.invalidResponse("Storyteller output is not valid UTF-8.")
-        }
+        return Data(stripMarkdownFence(content).utf8)
+    }
 
-        let recipe = try JSONDecoder().decode(Recipe.self, from: jsonData)
-        return recipe
+    private func modeRule(for mode: WallpaperMode) -> String {
+        switch mode {
+        case .lighting:
+            return "Keep the camera and scene geometry fixed. Change only illumination, atmosphere, sky, and shadows through the day."
+        case .comic:
+            return "Tell a continuous story through separate poses and actions while keeping character design, setting geometry, and camera framing consistent."
+        }
     }
 
     private func stripMarkdownFence(_ raw: String) -> String {
@@ -98,4 +188,41 @@ public struct OpenAICompatibleStoryteller: StorytellerProvider {
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+}
+
+private struct CreativeBrief: Encodable {
+    let idea: String
+    let direction: CreativeDirection?
+}
+
+private struct DirectionsResponse: Decodable {
+    let directions: [CreativeDirection]
+}
+
+/// Read creative content only. File references, provider settings, and prompt overrides belong to the local project.
+private struct StoryboardResponse: Decodable {
+    struct Frame: Decodable {
+        let id: String
+        let time: TimeOfDay
+        let light: String
+        let action: String
+        let reference: ReferenceStrategy?
+    }
+
+    let schemaVersion: Int
+    let mode: WallpaperMode
+    let title: String
+    let styleBible: StyleBible
+    let keyframes: [Frame]
+}
+
+private extension CreativeDirection {
+    var hasCompleteText: Bool {
+        [title, summary, artStyle, characterGuide, sceneGuide].allSatisfy { !normalizedText($0).isEmpty }
+    }
+}
+
+private func normalizedText(_ text: String) -> String {
+    let normalized = text.precomposedStringWithCompatibilityMapping.lowercased()
+    return String(normalized.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
 }

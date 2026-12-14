@@ -9,7 +9,6 @@ struct InspectorPanelView: View {
     @Environment(\.openSettings) private var openSettings
 
     @State private var ideaPrompt: String = ""
-    @State private var draftFrameCount: Int = 8
     @State private var newLockedElement: String = ""
     @State private var showAdvancedModel: Bool = false
 
@@ -302,6 +301,56 @@ struct InspectorPanelView: View {
         })
     }
 
+    private func guide(_ label: String, _ prompt: String, _ key: WritableKeyPath<StyleBible, String?>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            TextField(label, text: Binding(
+                get: { store.recipe?.styleBible[keyPath: key] ?? "" },
+                set: { text in
+                    store.recipe?.styleBible[keyPath: key] = text.isEmpty ? nil : text
+                    store.markRecipeDirty()
+                }
+            ), prompt: Text(prompt), axis: .vertical)
+            .lineLimit(2...5)
+            .studioFormInputField(width: nil)
+        }
+    }
+
+    private var referenceImages: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let anchor = store.recipe?.references?.anchorImage {
+                referenceRow(anchor) { store.recipe?.references?.anchorImage = nil }
+            }
+            ForEach(store.recipe?.references?.characterSheets ?? [], id: \.self) { path in
+                referenceRow(path) { store.recipe?.references?.characterSheets.removeAll { $0 == path } }
+            }
+            Button(store.t("添加角色参考图…", "Add Character Reference…")) {
+                store.importReference(role: .characterSheet)
+            }
+            .studioSecondaryButton()
+            .controlSize(.small)
+            Text(store.t("参考图会随生图请求发送。移除关联会保留本地文件。",
+                         "References are sent with drawing requests. Unlinking keeps local files."))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func referenceRow(_ path: String, unlink: @escaping () -> Void) -> some View {
+        HStack {
+            if let url = store.workspace?.resolveRelativePath(path), let image = NSImage(contentsOf: url) {
+                Image(nsImage: image).resizable().scaledToFit().frame(width: 36, height: 32)
+            }
+            Text(URL(fileURLWithPath: path).lastPathComponent).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Button {
+                unlink()
+                store.markRecipeDirty()
+            } label: { Image(systemName: "minus.circle") }
+            .buttonStyle(.plain)
+            .help(store.t("移除关联", "Unlink"))
+        }
+    }
+
     @ViewBuilder
     private var projectInspectorForm: some View {
         if let recipe = store.recipe {
@@ -446,6 +495,9 @@ struct InspectorPanelView: View {
                         .studioFormInputField(width: nil)
                     }
 
+                    guide(store.t("角色设定", "Character"), store.t("外貌、服装、标志性物件", "Features, clothing and props"), \.characterGuide)
+                    guide(store.t("场景设定", "Scene"), store.t("机位、构图和固定物件", "Camera, composition and layout"), \.sceneGuide)
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text(store.t("全天固定不变的内容", "Always Keep Unchanged"))
                             .font(.caption)
@@ -501,6 +553,7 @@ struct InspectorPanelView: View {
                         .studioSecondaryButton()
                         .controlSize(.small)
                     }
+                    referenceImages
                 } header: {
                     Text(store.t("画风与参考图", "Style & Reference"))
                 }
@@ -516,17 +569,11 @@ struct InspectorPanelView: View {
                         .lineLimit(2...4)
                         .studioFormInputField(width: nil)
 
-                        HStack {
-                            Stepper(store.t("\(draftFrameCount) 幕", "\(draftFrameCount) scenes"), value: $draftFrameCount, in: 2...24)
-                                .monospacedDigit()
-                            Spacer()
-                            Button(store.t("AI 帮我想分镜", "Draft Scenes")) {
-                                store.runStoryboardGeneration(idea: ideaPrompt, frameCount: draftFrameCount)
-                            }
-                            .studioSecondaryButton()
-                            .controlSize(.small)
-                            .disabled(ideaPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+                        Button(store.t("进入 AI 创作…", "Create with AI…")) {
+                            store.startCreation(idea: ideaPrompt)
                         }
+                        .studioSecondaryButton()
+                        .disabled(!store.canStartCreation)
                     }
                 } header: {
                     Text(store.t("AI 灵感助手", "AI Storyboard Helper"))

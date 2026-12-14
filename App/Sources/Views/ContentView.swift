@@ -35,6 +35,20 @@ struct ContentView: View {
         .overlay(alignment: .bottom) {
             floatingToastOverlay
         }
+        .sheet(item: $store.creationSession, onDismiss: store.presentQueuedReview) { session in
+            CreationSheet(store: store, session: session)
+        }
+        .sheet(item: $store.generationReview) { review in
+            GenerationReviewSheet(store: store, frameIDs: review.frameIDs, isBatch: review.isBatch) { instruction in
+                store.confirmGeneration(review, instruction: instruction)
+            }
+        }
+        .sheet(isPresented: $store.showContinuityReview, onDismiss: store.presentQueuedReview) {
+            ContinuityReviewSheet(store: store) { id in
+                store.reviewAfterDismiss = id
+                store.showContinuityReview = false
+            }
+        }
         .sheet(isPresented: $store.showExportSheet) {
             ExportSheetView(store: store)
                 .frame(width: 560, height: 620)
@@ -117,6 +131,21 @@ struct ContentView: View {
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
+            Button { store.startCreation() } label: {
+                Label(store.t("AI 创作", "Create with AI"), systemImage: "sparkles")
+                    .labelStyle(.titleAndIcon)
+            }
+            .disabled(!store.canStartCreation)
+            .help(store.t("构思方向与全天分镜（⌥⌘N）", "Develop an idea and storyboard (⌥⌘N)"))
+
+            Button {
+                store.stopTimelinePlayback()
+                store.showContinuityReview = true
+            } label: {
+                Label(store.t("审片", "Review"), systemImage: "rectangle.split.2x1")
+            }
+            .disabled(store.frameImages.isEmpty || !store.canStartCreation)
+            .help(store.t("对照上一幕或母图，检查连续性", "Compare against the previous frame or anchor"))
             Button {
                 store.reloadFromDisk(forceRecipeReload: true)
                 store.showToast(store.t("已同步文件夹最新内容", "Synced latest folder contents"))
@@ -347,18 +376,14 @@ struct ContentView: View {
                         .padding(.horizontal, 4)
                         .padding(.vertical, 2)
                     } else if store.missingFrameCount > 0 {
-                        let hasAnchor = !store.frameImages.isEmpty || store.recipe?.references?.anchorImage != nil
+                        let hasAnchor = !store.frameImages.isEmpty
                         Button {
-                            store.generateFrames(
-                                targetFrameID: hasAnchor ? nil : (store.selectedFrameID ?? frames.first?.id),
-                                anchorOnly: !hasAnchor,
-                                skipExisting: hasAnchor
-                            )
+                            store.generateFrames()
                         } label: {
                             Label(
                                 hasAnchor
-                                    ? store.t("生成剩余 \(store.missingFrameCount) 张画面", "Generate \(store.missingFrameCount) Remaining")
-                                    : store.t("第 1 步：试画第一张底图", "Step 1: Draw Anchor First"),
+                                    ? store.t("确认并补齐 \(store.missingFrameCount) 张画面", "Generate \(store.missingFrameCount) Remaining")
+                                    : store.t("试画选中的一幕", "Try Selected Frame"),
                                 systemImage: "sparkles"
                             )
                             .frame(maxWidth: .infinity)
@@ -827,7 +852,7 @@ struct ContentView: View {
         } else {
             emptyFrameOnboarding(
                 for: activeFrame,
-                isFirstFrame: store.frameImages.isEmpty && store.recipe?.references?.anchorImage == nil
+                isFirstFrame: store.frameImages.isEmpty
             )
         }
     }
@@ -841,7 +866,7 @@ struct ContentView: View {
 
             VStack(spacing: 6) {
                 Text(isFirstFrame
-                     ? store.t("第 1 步：先确定第一张底图", "Step 1: Create Your First Anchor Image")
+                     ? store.t("先试画选中的一幕", "Try Your Selected Moment First")
                      : store.t("这一幕还没有画面", "This Moment Needs an Image"))
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.white)
@@ -858,10 +883,10 @@ struct ContentView: View {
             if let id = frame?.id {
                 HStack(spacing: 12) {
                     Button {
-                        store.generateFrames(targetFrameID: id, anchorOnly: isFirstFrame)
+                        store.generateFrames(targetFrameID: id)
                     } label: {
                         Label(
-                            isFirstFrame ? store.t("AI 试画第一张底图", "Draw Anchor with AI") : store.t("AI 画出这一张", "Draw This Moment"),
+                            isFirstFrame ? store.t("AI 试画这一幕", "Draw Anchor with AI") : store.t("AI 画出这一张", "Draw This Moment"),
                             systemImage: "sparkles"
                         )
                     }
@@ -897,8 +922,8 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 28) {
-                Spacer(minLength: 12)
+            VStack(spacing: 18) {
+                Spacer(minLength: 8)
 
                 VStack(spacing: 10) {
                     Image(systemName: "sun.and.horizon.fill")
@@ -916,6 +941,14 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 580)
                 }
+
+                Button { store.startCreation() } label: {
+                    Label(store.t("从一句话开始 AI 创作", "Create with AI from an idea"), systemImage: "sparkles")
+                        .padding(.horizontal, 14)
+                }
+                .studioPrimaryButton()
+                .controlSize(.large)
+                .disabled(!store.canStartCreation)
 
                 HStack(spacing: 16) {
                     welcomeCard(
@@ -1134,7 +1167,7 @@ struct ContentView: View {
             .padding(.vertical, 10)
             .studioGlassCapsule(tint: .red.opacity(0.18))
             .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
-            .padding(.bottom, 18)
+            .padding(.bottom, store.workspace == nil ? 18 : 86)
         } else if let banner = store.statusBanner {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
@@ -1155,7 +1188,7 @@ struct ContentView: View {
             .padding(.vertical, 9)
             .studioGlassCapsule()
             .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
-            .padding(.bottom, 18)
+            .padding(.bottom, store.workspace == nil ? 18 : 86)
         }
     }
 

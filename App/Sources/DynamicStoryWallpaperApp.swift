@@ -12,6 +12,10 @@ struct DynamicStoryWallpaperApp: App {
         .defaultSize(width: 1240, height: 780)
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button(store.t("AI 创作…", "Create with AI…")) { store.startCreation() }
+                    .keyboardShortcut("n", modifiers: [.command, .option])
+                    .disabled(!store.canStartCreation)
+
                 Button(store.t("新建光影渐变壁纸...", "New Lighting Wallpaper...")) {
                     store.promptCreateNewProject(mode: .lighting, driver: .solar)
                 }

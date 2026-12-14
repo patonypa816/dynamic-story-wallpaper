@@ -24,6 +24,10 @@ Choose the pipeline before creating `project.json`:
 
 ## 2. Generation approvals and delivery boundaries
 
+For a loose idea, offer three distinct **text** directions and let the user choose or refine one. A specific brief can go directly to a draft. Use optional `styleBible.characterGuide` and `styleBible.sceneGuide` for persistent character details, camera and layout. Normal prompts reuse them at every drawing step. A per-frame `promptOverride` replaces the composed prompt, so include any required continuity and safe-area details there.
+
+Before each approved drawing stage, state which frames, how many, the selected model, requested size and any reference images sent to the provider. Estimate charges from an explicitly supplied rate and currency for that request. Otherwise say the amount is unknown. Never assume a model or an image request is free.
+
 1. **Gate 1 — Storyboard Approval Before Spending Image Credits**:
    For a new workspace initialize it first. Write or refine `project.json` (conforming to `docs/schemas/project.schema.json`), run `dsw validate <dir> --json`, and present the title, mode, schedule, and keyframe list to the user for confirmation **before generating any images**.
 2. **Gate 2 — Anchor Trial Before Batch Generation**:
@@ -41,9 +45,12 @@ Reuse an existing project without reinitializing it. Use `dsw` directly if insta
 
 ```bash
 dsw init <project-dir> --mode <lighting|comic> [--driver <time|solar>] --title "<Title>" --json
-# Edit <project-dir>/project.json (or call `dsw storyboard` if storyteller LLM is configured)
+# Edit <project-dir>/project.json, or preview with an authorized storyteller call before saving.
+# dsw storyboard <project-dir> --idea "<idea>" --draft-only --json
 dsw validate <project-dir> --json
 ```
+Use `data.draft` from a preview to apply the reviewed content without a second text request. Omitting `--draft-only` generates and writes a new storyboard. Preserve existing artwork by saving a different story to a fresh project.
+
 Verify a zero exit status, `ok: true` and `data.isValid: true`. A valid recipe can still have missing images. Check actual files in Step C before packing.
 
 - Use `--driver time` (default) for fixed 24-hour clock schedules (`apple_desktop:h24`).
@@ -69,6 +76,8 @@ Keep key subjects inside the macOS safe area in every prompt:
   If starting from a user's own photo/artwork, copy it into `<project-dir>/references/anchor.png` and set `references.anchorImage = "references/anchor.png"` in `project.json`.
 
 ### Step C — Automated QA, Visual Contact Sheet & Single-Frame Rework Loop
+
+The App runs a read-only image check after filling the set and allows comparing each moment with the previous one or the anchor. Check character, props and camera continuity visually. A technical QA pass alone cannot confirm those details. In the App, an optional redraw instruction applies to that request only.
 ```bash
 dsw qa <project-dir> --json
 ```

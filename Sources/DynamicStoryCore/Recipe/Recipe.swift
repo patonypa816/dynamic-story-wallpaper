@@ -222,11 +222,21 @@ public struct StyleBible: Sendable, Hashable, Codable {
     public var artStyle: String
     public var lockedElements: [String]
     public var safeAreaRule: String
+    public var characterGuide: String?
+    public var sceneGuide: String?
 
-    public init(artStyle: String, lockedElements: [String], safeAreaRule: String) {
+    public init(
+        artStyle: String,
+        lockedElements: [String],
+        safeAreaRule: String,
+        characterGuide: String? = nil,
+        sceneGuide: String? = nil
+    ) {
         self.artStyle = artStyle
         self.lockedElements = lockedElements
         self.safeAreaRule = safeAreaRule
+        self.characterGuide = characterGuide
+        self.sceneGuide = sceneGuide
     }
 }
 

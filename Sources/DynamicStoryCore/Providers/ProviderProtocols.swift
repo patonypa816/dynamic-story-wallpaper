@@ -132,25 +132,48 @@ public struct GeneratedImage: Sendable {
     }
 }
 
-public struct StoryboardRequest: Sendable {
+/// A text-only concept and the visual details that should carry through the storyboard.
+public struct CreativeDirection: Codable, Sendable, Hashable {
+    public var title: String
+    public var summary: String
+    public var artStyle: String
+    public var characterGuide: String
+    public var sceneGuide: String
+
+    public init(title: String, summary: String, artStyle: String, characterGuide: String, sceneGuide: String) {
+        self.title = title
+        self.summary = summary
+        self.artStyle = artStyle
+        self.characterGuide = characterGuide
+        self.sceneGuide = sceneGuide
+    }
+}
+
+public struct StoryboardRequest: Sendable, Equatable {
     public let idea: String
     public let mode: WallpaperMode
     public let frameCount: Int
     public let nightStart: TimeOfDay
     public let nightEnd: TimeOfDay
+    public let direction: CreativeDirection?
+    let requiresExactFrameCount: Bool
 
     public init(
         idea: String,
         mode: WallpaperMode,
         frameCount: Int? = nil,
         nightStart: TimeOfDay = try! TimeOfDay(hour: 20, minute: 0),
-        nightEnd: TimeOfDay = try! TimeOfDay(hour: 8, minute: 0)
+        nightEnd: TimeOfDay = try! TimeOfDay(hour: 8, minute: 0),
+        direction: CreativeDirection? = nil
     ) {
         self.idea = idea
         self.mode = mode
         self.frameCount = frameCount ?? (mode == .lighting ? 4 : 12)
         self.nightStart = nightStart
         self.nightEnd = nightEnd
+        self.direction = direction
+        // In the original one-step flow an omitted count was only a suggestion to the provider.
+        self.requiresExactFrameCount = frameCount != nil || direction != nil
     }
 }
 
@@ -193,6 +216,8 @@ public enum ProviderError: Error, LocalizedError, Sendable {
 
 /// Composes consistent, safe-area-aware prompts from a Recipe and KeyframeSpec.
 public enum PromptComposer {
+    static let macOSSafeAreaRule = "Keep focal subjects inside the central safe area. Leave the top 10% clear for the menu bar and notch, bottom 12% clear for the Dock, and rightmost 8% quiet for icons. Allow for the 16:10 crop by keeping key details away from the outer 6% on both sides."
+
     public static func compose(
         recipe: Recipe,
         keyframe: KeyframeSpec,
@@ -212,6 +237,17 @@ public enum PromptComposer {
             sections.append("Locked visual elements: \(locked).")
         }
 
+        if let guide = recipe.styleBible.characterGuide?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !guide.isEmpty {
+            sections.append("Locked character design: \(guide)")
+        }
+        if let guide = recipe.styleBible.sceneGuide?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !guide.isEmpty {
+            sections.append("Locked scene design: \(guide)")
+        }
+        if recipe.canvas.safeAreaPreset == "macos-standard" {
+            sections.append(macOSSafeAreaRule)
+        }
         if !recipe.styleBible.safeAreaRule.isEmpty {
             sections.append("Composition & macOS safe area rule: \(recipe.styleBible.safeAreaRule).")
         }
@@ -260,10 +296,16 @@ public enum GenerationOrchestrator {
         anchorOnly: Bool = false,
         skipExisting: Bool = true,
         imageSizeOverride: ImageSizePreset? = nil,
+        approvedFrameIDs: [String]? = nil,
+        approvedRecipe: Recipe? = nil,
+        redrawInstruction: String? = nil,
         onProgress: (@Sendable (Int, Int, String) -> Void)? = nil,
         onFrameCompleted: (@Sendable (GeneratedFrameRecord) -> Void)? = nil
     ) async throws -> [GeneratedFrameRecord] {
         let recipe = try workspace.loadRecipe()
+        if let approvedRecipe, approvedRecipe != recipe {
+            throw ProviderError.invalidResponse("The storyboard changed. Review the generation plan again.")
+        }
         let validation = RecipeValidator.validate(recipe, workspace: workspace)
         guard validation.isValid else {
             throw HEICError.invalidRecipe(validation.issues)
@@ -295,6 +337,9 @@ public enum GenerationOrchestrator {
         let targetFrames = fillsMissingFrames
             ? plannedFrames.filter { workspace.resolveFrameURL(for: $0.id) == nil }
             : plannedFrames
+        if let approvedFrameIDs, targetFrames.map(\.id) != approvedFrameIDs {
+            throw ProviderError.invalidResponse("The set of frames changed. Review the generation plan again.")
+        }
         guard !targetFrames.isEmpty else { return [] }
 
         let imageSize = imageSizeOverride ?? recipe.canvas.imageSize ?? .k2
@@ -320,6 +365,12 @@ public enum GenerationOrchestrator {
             let operationMode: String
             let redrawsAnchor = explicitAnchorURL == nil && anchorFrameID == kf.id
 
+            var prompt = PromptComposer.compose(recipe: recipe, keyframe: kf, isAnchor: anchorURL == nil || redrawsAnchor)
+            if targetFrameID == kf.id, let note = redrawInstruction?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !note.isEmpty {
+                prompt += "\nRevision for this frame only: \(note)"
+            }
+
             if let anchorURL, !redrawsAnchor {
                 let anchorInput = try cachedAnchor ?? ReferenceImageInput.fromFile(url: anchorURL, label: "anchor")
                 cachedAnchor = anchorInput
@@ -334,7 +385,6 @@ public enum GenerationOrchestrator {
                     }
                 }
 
-                let prompt = PromptComposer.compose(recipe: recipe, keyframe: kf, isAnchor: false)
                 generated = try await provider.editFrame(FrameEditRequest(
                     prompt: prompt,
                     aspectRatio: recipe.canvas.aspectRatio,
@@ -345,7 +395,6 @@ public enum GenerationOrchestrator {
                 ))
                 operationMode = prevInput == nil ? "edit_from_anchor" : "edit_from_anchor_and_prev"
             } else {
-                let prompt = PromptComposer.compose(recipe: recipe, keyframe: kf, isAnchor: true)
                 generated = try await provider.generateAnchor(AnchorGenerationRequest(
                     prompt: prompt,
                     aspectRatio: recipe.canvas.aspectRatio,

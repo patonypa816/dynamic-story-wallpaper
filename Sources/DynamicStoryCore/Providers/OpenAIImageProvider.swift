@@ -46,7 +46,7 @@ public struct OpenAIImageProvider: ImageEditProvider {
         let payload: [String: Any] = [
             "model": model,
             "prompt": request.prompt,
-            "size": openAISize(for: request.aspectRatio),
+            "size": Self.requestedSize(for: request.aspectRatio),
             "n": 1,
         ]
 
@@ -85,7 +85,7 @@ public struct OpenAIImageProvider: ImageEditProvider {
 
         appendField("model", model)
         appendField("prompt", request.prompt)
-        appendField("size", openAISize(for: request.aspectRatio))
+        appendField("size", Self.requestedSize(for: request.aspectRatio))
 
         var refs: [ReferenceImageInput] = [request.anchorImage]
         if let prev = request.previousImage {
@@ -112,7 +112,7 @@ public struct OpenAIImageProvider: ImageEditProvider {
 
     // MARK: - Helpers
 
-    private func openAISize(for aspectRatio: String) -> String {
+    public static func requestedSize(for aspectRatio: String) -> String {
         switch aspectRatio {
         case "1:1": return "1024x1024"
         case "9:16", "3:4": return "1024x1536"
