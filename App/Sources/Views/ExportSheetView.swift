@@ -39,15 +39,20 @@ struct ExportSheetView: View {
                         LabeledContent(store.t("变化方式", "Style"), value: store.modeLabel(recipe.mode))
                         LabeledContent(store.t("切换依据", "Trigger"), value: store.driverLabel(recipe.schedule.effectiveDriver))
 
-                        if let report = store.validationReport {
+                        if let report = store.validationReport, !report.isValid {
+                            ForEach(report.issues.filter { $0.severity == .error }, id: \.self) { issue in
+                                Label(issue.message, systemImage: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                            }
+                        } else if let report = store.validationReport {
                             LabeledContent(store.t("画面准备度", "Readiness")) {
                                 Label(
-                                    report.isValid && store.missingFrameCount == 0
+                                    store.missingFrameCount == 0
                                         ? store.t("全部 \(report.keyframeCount) 幕已就绪", "All \(report.keyframeCount) moments ready")
                                         : store.t("还差 \(store.missingFrameCount) 张画面", "\(store.missingFrameCount) image(s) missing"),
-                                    systemImage: (report.isValid && store.missingFrameCount == 0) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                                    systemImage: (store.missingFrameCount == 0) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                                 )
-                                .foregroundStyle((report.isValid && store.missingFrameCount == 0) ? .green : .orange)
+                                .foregroundStyle((store.missingFrameCount == 0) ? .green : .orange)
                             }
                         }
 
@@ -76,7 +81,7 @@ struct ExportSheetView: View {
                         }
                     }
 
-                    if let result = store.lastPackResult {
+                    if let result = store.lastPackResult, store.errorMessage == nil {
                         Section {
                             LabeledContent(store.t("文件名", "File")) {
                                 Text(URL(fileURLWithPath: result.outputPath).lastPathComponent)
@@ -88,10 +93,10 @@ struct ExportSheetView: View {
                             }
                             LabeledContent(store.t("动态驱动协议", "Dynamic Driver")) {
                                 if result.inspection.solar != nil {
-                                    Text(store.t("原生随日出日落（校验通过）", "Native Sunrise & Sunset (Verified)"))
+                                    Text(store.t("随日出日落（文件校验通过）", "Sunrise & Sunset (File Verified)"))
                                         .foregroundStyle(.green)
                                 } else if result.inspection.h24 != nil {
-                                    Text(store.t("原生 24 小时时钟（校验通过）", "Native 24-Hour Clock (Verified)"))
+                                    Text(store.t("24 小时时钟（文件校验通过）", "24-Hour Clock (File Verified)"))
                                         .foregroundStyle(.green)
                                 }
                             }
@@ -157,7 +162,8 @@ struct ExportSheetView: View {
                         }
                         .studioPrimaryButton()
                         .controlSize(.small)
-                        .disabled(store.isBusy || store.missingFrameCount > 0)
+                        .disabled(store.isBusy || store.isGeneratingFrames || store.missingFrameCount > 0
+                                  || store.validationReport?.isValid != true)
                     }
                 }
             }

@@ -187,104 +187,43 @@ public enum TimelinePlanner {
     /// Strictly returns `weight == 0.0` in `.comic` mode (never blends pixels).
     public static func sample(at rawMinute: Double, in recipe: Recipe) -> TimelineSample? {
         let sorted = recipe.keyframes.sorted { $0.time < $1.time }
-        guard !sorted.isEmpty else { return nil }
+        guard !sorted.isEmpty, rawMinute.isFinite else { return nil }
+        let minute = ((rawMinute.truncatingRemainder(dividingBy: 1440)) + 1440).truncatingRemainder(dividingBy: 1440)
+        return sample(at: minute, sorted: sorted, mode: recipe.mode, night: heldNight(in: recipe))
+    }
 
-        let minute = ((rawMinute.truncatingRemainder(dividingBy: 1440.0)) + 1440.0).truncatingRemainder(dividingBy: 1440.0)
+    /// Only freeze a defined night scene. An explicit scene inside the range takes precedence.
+    private static func heldNight(in recipe: Recipe) -> TimeRange? {
+        let night = recipe.schedule.nightRange
+        guard recipe.schedule.effectiveHoldNightPlateau, night.start != night.end,
+              recipe.keyframes.contains(where: { $0.time == night.start }),
+              !recipe.keyframes.contains(where: { $0.time != night.start && night.contains($0.time) })
+        else { return nil }
+        return night
+    }
 
-        if sorted.count == 1 {
-            let only = sorted[0]
-            return TimelineSample(
-                minute: minute,
-                fromFrameID: only.id,
-                toFrameID: only.id,
-                weight: 0.0,
-                activeFrameID: only.id
-            )
-        }
-
-        // Find cyclic neighbors around the 24-hour clock.
-        let times = sorted.map { Double($0.time.minutesSinceMidnight) }
-        var prevIndex = sorted.count - 1
-        var nextIndex = 0
-        for i in 0..<sorted.count {
-            if times[i] <= minute {
-                prevIndex = i
-                nextIndex = (i + 1) % sorted.count
-            } else {
-                break
-            }
-        }
-
+    // Both playback and encoding use this sampler with sorted, nonempty keyframes.
+    private static func sample(
+        at minute: Double, sorted: [KeyframeSpec], mode: WallpaperMode, night: TimeRange?
+    ) -> TimelineSample {
+        let prevIndex = sorted.lastIndex { Double($0.time.minutesSinceMidnight) <= minute } ?? sorted.count - 1
         let prevKF = sorted[prevIndex]
-        let nextKF = sorted[nextIndex]
+        let nextKF = sorted[(prevIndex + 1) % sorted.count]
+        let prevTime = Double(prevKF.time.minutesSinceMidnight)
+        let nextTime = Double(nextKF.time.minutesSinceMidnight)
+        let still = TimelineSample(
+            minute: minute, fromFrameID: prevKF.id, toFrameID: prevKF.id,
+            weight: 0, activeFrameID: prevKF.id
+        )
+        guard mode == .lighting, sorted.count > 1, abs(minute - prevTime) >= 0.001 else { return still }
 
-        // Comic mode iron rule: never blend pixels; crisp cut at each keyframe's timestamp.
-        if recipe.mode == .comic {
-            return TimelineSample(
-                minute: minute,
-                fromFrameID: prevKF.id,
-                toFrameID: prevKF.id,
-                weight: 0.0,
-                activeFrameID: prevKF.id
-            )
-        }
-
-        // Exact keyframe hit (within 0.001 min)
-        if abs(minute - times[prevIndex]) < 0.001 {
-            return TimelineSample(
-                minute: minute,
-                fromFrameID: prevKF.id,
-                toFrameID: prevKF.id,
-                weight: 0.0,
-                activeFrameID: prevKF.id
-            )
-        }
-
-        let prevTime = times[prevIndex]
-        let nextTime = times[nextIndex]
-
-        // Honor pure night plateau when enabled and there is an overnight wrap from a night keyframe to day-start.
-        if recipe.schedule.effectiveHoldNightPlateau {
-            let nightRange = recipe.schedule.nightRange
-            let nightEndMin = Double(nightRange.end.minutesSinceMidnight)
-            let hasKeyframeStrictlyInsideNight = sorted.contains { kf in
-                kf.time != nightRange.start && nightRange.contains(kf.time)
-            }
-            let isNightToDayWrap = (prevTime >= nextTime)
-            if isNightToDayWrap && !hasKeyframeStrictlyInsideNight && nightRange.contains(prevKF.time) && nightEndMin <= nextTime {
-                let currentTOD = TimeOfDay(minutesSinceMidnight: Int(minute.rounded(.down)) % 1440)
-                if nightRange.contains(currentTOD) {
-                    return TimelineSample(
-                        minute: minute,
-                        fromFrameID: prevKF.id,
-                        toFrameID: prevKF.id,
-                        weight: 0.0,
-                        activeFrameID: prevKF.id
-                    )
-                }
-                if nightEndMin < nextTime && minute >= nightEndMin && minute < nextTime {
-                    let linearT = (minute - nightEndMin) / (nextTime - nightEndMin)
-                    let clamped = max(0.0, min(1.0, linearT))
-                    let smooth = clamped * clamped * (3.0 - 2.0 * clamped)
-                    return TimelineSample(
-                        minute: minute,
-                        fromFrameID: prevKF.id,
-                        toFrameID: nextKF.id,
-                        weight: smooth,
-                        activeFrameID: smooth >= 0.5 ? nextKF.id : prevKF.id
-                    )
-                }
-            }
-        }
-
-        let span: Double
-        let elapsed: Double
-        if nextTime > prevTime {
-            span = nextTime - prevTime
-            elapsed = minute - prevTime
-        } else {
-            span = (1440.0 - prevTime) + nextTime
-            elapsed = minute >= prevTime ? (minute - prevTime) : ((1440.0 - prevTime) + minute)
+        var span = nextTime - prevTime + (nextTime < prevTime ? 1440 : 0)
+        var elapsed = minute - prevTime + (minute < prevTime ? 1440 : 0)
+        if let night, prevKF.time == night.start {
+            let duration = Double((night.end.minutesSinceMidnight - night.start.minutesSinceMidnight + 1440) % 1440)
+            guard elapsed >= duration else { return still }
+            span -= duration
+            elapsed -= duration
         }
 
         let linearT = span > 0 ? elapsed / span : 0.0
@@ -334,14 +273,7 @@ public enum TimelinePlanner {
         }
 
         let darkIdx = closestIndex(to: recipe.schedule.darkAppearanceFrame, in: frames.map(\.time))
-        var entries = frames.map { H24TimeEntry(frameIndex: $0.index, timeFraction: $0.time.normalizedFraction) }
-        if !entries.contains(where: { $0.timeFraction == 0.0 }) {
-            // Carry over the last frame of the previous evening across midnight.
-            let latestFrame = frames.max(by: { $0.time < $1.time })?.index ?? darkIdx
-            entries.append(H24TimeEntry(frameIndex: latestFrame, timeFraction: 0.0))
-        }
-        entries.sort { $0.timeFraction < $1.timeFraction }
-
+        let entries = clockEntries(for: frames)
         let driver = recipe.schedule.effectiveDriver
         let solarEntries = buildSolarEntries(frames: frames, keyframesByID: Dictionary(uniqueKeysWithValues: sortedKeyframes.map { ($0.id, $0) }))
 
@@ -357,54 +289,19 @@ public enum TimelinePlanner {
     }
 
     private static func buildLightingPlan(recipe: Recipe, sortedKeyframes: [KeyframeSpec]) -> TimelinePlan {
-        let targetCount = max(recipe.schedule.targetFrameCount, sortedKeyframes.count)
-        let holdNight = recipe.schedule.effectiveHoldNightPlateau
-        let nightStart = recipe.schedule.nightRange.start.minutesSinceMidnight
-        let nightEnd = recipe.schedule.nightRange.end.minutesSinceMidnight
-
-        // Determine active span: full 24h cycle when night plateau is disabled, or daytime span when enabled.
-        let useFull24h = !holdNight || (nightStart == nightEnd)
-        var sampleMinutes: [Int] = []
-        if targetCount == 1 {
-            sampleMinutes = [useFull24h ? 0 : nightEnd]
-        } else if useFull24h {
-            let step = 1440.0 / Double(targetCount)
-            for i in 0..<targetCount {
-                let raw = Int((Double(i) * step).rounded())
-                sampleMinutes.append(((raw % 1440) + 1440) % 1440)
-            }
-        } else {
-            let activeStart = nightEnd
-            let activeDuration = nightStart > nightEnd
-                ? (nightStart - nightEnd)
-                : ((1440 - nightEnd) + nightStart)
-            let step = Double(activeDuration) / Double(targetCount - 1)
-            for i in 0..<targetCount {
-                let raw = Int((Double(activeStart) + Double(i) * step).rounded())
-                sampleMinutes.append(((raw % 1440) + 1440) % 1440)
-            }
-        }
-
-        // Deduplicate while preserving chronological order along the active span.
-        var uniqueMinutes: [Int] = []
-        for m in sampleMinutes where !uniqueMinutes.contains(m) {
-            uniqueMinutes.append(m)
-        }
-
-        var rawPlans: [RenderFramePlan] = uniqueMinutes.enumerated().map { idx, minute in
+        let night = heldNight(in: recipe)
+        let target = max(recipe.schedule.targetFrameCount, sortedKeyframes.count)
+        let minutes = lightingMinutes(keyframes: sortedKeyframes, target: target, night: night)
+        var rawPlans = minutes.enumerated().map { idx, minute in
             let tod = TimeOfDay(minutesSinceMidnight: minute)
-            let (fromKF, toKF, weight) = interpolatePair(at: minute, keyframes: sortedKeyframes)
-            let pct = Int((weight * 100.0).rounded())
-            let label = (fromKF.id == toKF.id || pct == 0)
-                ? "\(tod.formatted) \(fromKF.id) 100%"
-                : "\(tod.formatted) \(fromKF.id)→\(toKF.id) \(pct)%"
+            let frame = sample(at: Double(minute), sorted: sortedKeyframes, mode: .lighting, night: night)
+            let pct = Int((frame.weight * 100).rounded())
+            let label = frame.fromFrameID == frame.toFrameID || pct == 0
+                ? "\(tod.formatted) \(frame.fromFrameID) 100%"
+                : "\(tod.formatted) \(frame.fromFrameID)→\(frame.toFrameID) \(pct)%"
             return RenderFramePlan(
-                index: idx,
-                time: tod,
-                label: label,
-                fromFrameID: fromKF.id,
-                toFrameID: toKF.id,
-                weight: weight
+                index: idx, time: tod, label: label, fromFrameID: frame.fromFrameID,
+                toFrameID: frame.toFrameID, weight: frame.weight
             )
         }
 
@@ -425,12 +322,7 @@ public enum TimelinePlanner {
         }
 
         let darkIdx = closestIndex(to: recipe.schedule.darkAppearanceFrame, in: reindexed.map(\.time))
-        var entries = reindexed.map { H24TimeEntry(frameIndex: $0.index, timeFraction: $0.time.normalizedFraction) }
-        if !entries.contains(where: { $0.timeFraction == 0.0 }) {
-            entries.append(H24TimeEntry(frameIndex: darkIdx, timeFraction: 0.0))
-        }
-        entries.sort { $0.timeFraction < $1.timeFraction }
-
+        let entries = clockEntries(for: reindexed)
         let driver = recipe.schedule.effectiveDriver
         let solarEntries = buildSolarEntries(frames: reindexed, keyframesByID: Dictionary(uniqueKeysWithValues: sortedKeyframes.map { ($0.id, $0) }))
 
@@ -445,13 +337,21 @@ public enum TimelinePlanner {
         )
     }
 
-    /// Maps rendered frames onto a smooth, monotonic 360° solar altitude/azimuth curve for `apple_desktop:solar`.
+    private static func clockEntries(for frames: [RenderFramePlan]) -> [H24TimeEntry] {
+        var entries = frames.map { H24TimeEntry(frameIndex: $0.index, timeFraction: $0.time.normalizedFraction) }
+        entries.sort { $0.timeFraction < $1.timeFraction }
+        // Midnight continues the previous evening, independently of both static covers.
+        if entries.first?.timeFraction != 0, let latest = entries.last {
+            entries.insert(H24TimeEntry(frameIndex: latest.frameIndex, timeFraction: 0), at: 0)
+        }
+        return entries
+    }
+
+    /// Use the authored solar coordinates for explicit phases and the solar curve for other times.
     private static func buildSolarEntries(
         frames: [RenderFramePlan],
         keyframesByID: [String: KeyframeSpec]
     ) -> [SolarEntry] {
-        // Use explicit SolarPhase coordinates for exact unblended keyframes when distinct,
-        // and smooth sinusoidal solar path for interpolated frames so macOS tracks sunrise/sunset smoothly.
         let ordered = frames.sorted { $0.time < $1.time }
         return ordered.map { frame in
             if frame.fromFrameID == frame.toFrameID,
@@ -480,50 +380,25 @@ public enum TimelinePlanner {
         )
     }
 
-    private static func interpolatePair(
-        at minute: Int,
-        keyframes: [KeyframeSpec]
-    ) -> (KeyframeSpec, KeyframeSpec, Double) {
-        if keyframes.count == 1 {
-            return (keyframes[0], keyframes[0], 0.0)
-        }
-
-        // Exact keyframe match
-        if let exact = keyframes.first(where: { $0.time.minutesSinceMidnight == minute }) {
-            return (exact, exact, 0.0)
-        }
-
-        // Find cyclic neighbors around the 24-hour clock.
-        let times = keyframes.map { $0.time.minutesSinceMidnight }
-        var prevIndex = keyframes.count - 1
-        var nextIndex = 0
-
-        for i in 0..<keyframes.count {
-            if times[i] < minute {
-                prevIndex = i
-                nextIndex = (i + 1) % keyframes.count
-            } else {
-                break
+    /// Snap the closest free sampling slots to the authored keyframes, keeping the requested
+    /// count. A uniform grid alone can miss entire scenes, including the selected covers.
+    private static func lightingMinutes(keyframes: [KeyframeSpec], target: Int, night: TimeRange?) -> [Int] {
+        let start = night?.end.minutesSinceMidnight ?? 0
+        let duration = night.map { ($0.start.minutesSinceMidnight - start + 1440) % 1440 } ?? 1440
+        let count = min(target, night == nil ? 1440 : duration + 1)
+        let step = Double(duration) / Double(max(1, night == nil ? count : count - 1))
+        var slots = (0..<count).map { Int((Double($0) * step).rounded()) }
+        let required = Set(keyframes.map { ($0.time.minutesSinceMidnight - start + 1440) % 1440 })
+        // Preserve the start of the active interval when there is room for a non-keyframe.
+        var pinned = required
+        if pinned.count < count { pinned.insert(0) }
+        for minute in pinned.sorted() where !slots.contains(minute) {
+            let free = slots.indices.filter { !pinned.contains(slots[$0]) }
+            if let closest = free.min(by: { abs(slots[$0] - minute) < abs(slots[$1] - minute) }) {
+                slots[closest] = minute
             }
         }
-
-        let prevTime = times[prevIndex]
-        let nextTime = times[nextIndex]
-        let span: Int
-        let elapsed: Int
-        if nextTime > prevTime {
-            span = nextTime - prevTime
-            elapsed = minute - prevTime
-        } else {
-            span = (1440 - prevTime) + nextTime
-            elapsed = minute >= prevTime ? (minute - prevTime) : ((1440 - prevTime) + minute)
-        }
-
-        let linearT = span > 0 ? Double(elapsed) / Double(span) : 0.0
-        // Smoothstep easing prevents harsh lighting velocity jumps at keyframe boundaries.
-        let clamped = max(0.0, min(1.0, linearT))
-        let smooth = clamped * clamped * (3.0 - 2.0 * clamped)
-        return (keyframes[prevIndex], keyframes[nextIndex], smooth)
+        return slots.map { ($0 + start) % 1440 }.sorted()
     }
 
     private static func closestIndex(to target: TimeOfDay, in times: [TimeOfDay]) -> Int {

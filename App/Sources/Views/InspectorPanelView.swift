@@ -181,8 +181,8 @@ struct InspectorPanelView: View {
                             }
                         }
                     )) {
-                        Text(store.t("始终参照第一张底图", "Always match first image")).tag(ReferenceStrategy.anchor)
-                        Text(store.t("连贯参照上一张画面", "Follow previous moment")).tag(ReferenceStrategy.anchorAndPrevious)
+                        Text(store.t("只参照母图", "Anchor only")).tag(ReferenceStrategy.anchor)
+                        Text(store.t("参照母图和上一幕", "Anchor and previous scene")).tag(ReferenceStrategy.anchorAndPrevious)
                     }
 
                     VStack(alignment: .leading, spacing: 6) {

@@ -292,3 +292,110 @@ func timelineLiveSampling() throws {
     #expect(full24Plan.frames.count == 24)
     #expect(full24Plan.frames.contains(where: { $0.time.hour == 2 }))
 }
+
+@Test("The exported lighting samples match the scrubber, including dawn and custom static covers")
+func lightingPlanFollowsPreview() throws {
+    for driver in [ScheduleDriver.time, .solar] {
+        var recipe = Recipe.defaultTemplate(title: "Dawn", mode: .lighting)
+        recipe.schedule.driver = driver
+        recipe.schedule.darkAppearanceFrame = try TimeOfDay(parsing: "17:30")
+        let plan = try TimelinePlanner.plan(for: recipe)
+        let dawn = try #require(plan.frames.first { $0.time == recipe.schedule.nightRange.end })
+        #expect(dawn.fromFrameID == "k04_night")
+        #expect(dawn.weight == 0)
+        #expect(plan.frames[plan.lightAppearanceFrameIndex].time == recipe.schedule.lightAppearanceFrame)
+        #expect(plan.frames[plan.darkAppearanceFrameIndex].time == recipe.schedule.darkAppearanceFrame)
+        #expect(plan.frames.count == 24)
+        for frame in plan.frames {
+            let sample = try #require(TimelinePlanner.sample(at: Double(frame.time.minutesSinceMidnight), in: recipe))
+            #expect(frame.fromFrameID == sample.fromFrameID)
+            #expect(frame.toFrameID == sample.toFrameID)
+            #expect(frame.weight == sample.weight)
+        }
+        let midnight = try #require(plan.timeEntries.first { $0.timeFraction == 0 })
+        #expect(plan.frames[midnight.frameIndex].fromFrameID == "k04_night")
+        #expect(midnight.frameIndex != plan.darkAppearanceFrameIndex)
+    }
+}
+
+@Test("Explicit night scenes and solar phase keyframes survive export sampling")
+func lightingPlanPreservesKeyframes() throws {
+    var recipe = Recipe.defaultTemplate(title: "Moon", mode: .lighting)
+    recipe.schedule.driver = .solar
+    recipe.keyframes[0].solarPhase = .morning
+    let afterMidnight = try TimeOfDay(parsing: "02:15")
+    recipe.keyframes.append(KeyframeSpec(id: "moon", time: afterMidnight, light: "Moon", action: ""))
+    let plan = try TimelinePlanner.plan(for: recipe)
+    #expect(plan.frames.count == 24)
+    for kf in recipe.keyframes {
+        #expect(plan.frames.contains { $0.time == kf.time && $0.fromFrameID == kf.id && $0.toFrameID == kf.id })
+    }
+    let morning = try #require(plan.frames.first { $0.time == recipe.keyframes[0].time })
+    let position = try #require(plan.solarEntries.first { $0.frameIndex == morning.index })
+    #expect(position.altitude == SolarPhase.morning.solarCoordinates.altitude)
+    #expect(position.azimuth == SolarPhase.morning.solarCoordinates.azimuth)
+}
+
+@Test("Repacking only replaces the previous HEIC once the new file passes inspection")
+func heicRepackPreservesPriorOutput() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsw-repack-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let ws = try ProjectWorkspace.initialize(at: dir, title: "Repack", mode: .lighting)
+    var recipe = try ws.loadRecipe()
+    recipe.schedule.targetFrameCount = 6
+    try ws.saveRecipe(recipe)
+    let image = try ImageCodec.encodePNG(makeSyntheticScene())
+    for frame in recipe.keyframes { try ws.saveFrameImage(image, for: frame.id) }
+    let output = ws.defaultOutputHEICURL(for: recipe)
+    let previous = Data("previous export".utf8)
+    try previous.write(to: output)
+    let packed = try HEICPacker.pack(workspace: ws) { _, _, _ in
+        #expect((try? Data(contentsOf: output)) == previous)
+    }
+    let report = try HEICInspector.inspect(url: output)
+    #expect(report == packed.inspection)
+    #expect(report.filePath == output.path)
+    let plan = try TimelinePlanner.plan(for: recipe)
+    #expect(report.h24?.timeEntries == plan.timeEntries)
+    #expect(report.frameCount == plan.frames.count)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: ws.outputDirectory.path) == [output.lastPathComponent])
+
+    // A readable file of the right size and frame count still needs the exact schedule and covers.
+    let staged = dir.appendingPathComponent("candidate.heic")
+    try FileManager.default.copyItem(at: output, to: staged)
+    try previous.write(to: output)
+    for driver in [ScheduleDriver.time, .solar] {
+        recipe.schedule.darkAppearanceFrame = recipe.keyframes[1].time
+        recipe.schedule.driver = driver
+        let different = try TimelinePlanner.plan(for: recipe)
+        #expect(throws: HEICError.self) {
+            try HEICPacker.verifyAndCommit(staged: staged, to: output, plan: different, width: 320, height: 180)
+        }
+        #expect(try Data(contentsOf: output) == previous)
+    }
+}
+
+@Test("A lighting export cannot bypass failed alignment or overwrite the previous file")
+func lightingExportAlwaysChecksAlignment() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsw-reject-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let ws = try ProjectWorkspace.initialize(at: dir, title: "Reject", mode: .lighting)
+    var recipe = try ws.loadRecipe()
+    recipe.schedule.targetFrameCount = 4
+    try ws.saveRecipe(recipe)
+    for (index, frame) in recipe.keyframes.enumerated() {
+        let image = try makeSyntheticScene(corruptStructure: index == 2)
+        try ws.saveFrameImage(ImageCodec.encodePNG(image), for: frame.id)
+    }
+    let output = ws.defaultOutputHEICURL(for: recipe)
+    let previous = Data("keep".utf8)
+    try previous.write(to: output)
+    do {
+        _ = try HEICPacker.pack(workspace: ws, skipQA: true)
+        Issue.record("A drifting lighting frame was exported")
+    } catch HEICError.qaFailed(let report) {
+        #expect(report.rejectedCount == 1)
+    }
+    let untouched = try Data(contentsOf: output)
+    #expect(untouched == previous)
+}

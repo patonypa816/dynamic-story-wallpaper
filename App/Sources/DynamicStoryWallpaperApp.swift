@@ -119,13 +119,13 @@ struct DynamicStoryWallpaperApp: App {
                         store.runQA(autoAlign: false)
                     }
                     .keyboardShortcut("k", modifiers: [.command, .shift])
-                    .disabled(store.isBusy)
+                    .disabled(store.isBusy || store.isGeneratingFrames)
 
                     Button(store.t("自动校准微小偏移", "Auto-Align Frames")) {
                         store.runQA(autoAlign: true)
                     }
                     .keyboardShortcut("k", modifiers: [.command, .option])
-                    .disabled(store.isBusy)
+                    .disabled(store.isBusy || store.isGeneratingFrames)
                 }
             }
         }

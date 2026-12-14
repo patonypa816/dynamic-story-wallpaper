@@ -71,6 +71,8 @@ public struct ProjectWorkspace: Sendable, Hashable {
     public var previewsDirectory: URL { rootURL.appendingPathComponent("previews", isDirectory: true) }
     public var outputDirectory: URL { rootURL.appendingPathComponent("output", isDirectory: true) }
 
+    private var anchorFrameSelectionURL: URL { referencesDirectory.appendingPathComponent("anchor-frame.txt") }
+
     public init(rootURL: URL) {
         self.rootURL = rootURL.standardizedFileURL
     }
@@ -139,6 +141,7 @@ public struct ProjectWorkspace: Sendable, Hashable {
 
     /// Resolves `frames/<frameID>.<ext>` across supported image extensions (BYO-Images friendly).
     public func resolveFrameURL(for frameID: String) -> URL? {
+        guard (try? validateSafeID(frameID)) != nil else { return nil }
         let fm = FileManager.default
         for ext in Self.supportedImageExtensions {
             let candidate = framesDirectory.appendingPathComponent("\(frameID).\(ext)")
@@ -159,17 +162,22 @@ public struct ProjectWorkspace: Sendable, Hashable {
         try validateSafeID(frameID)
         try ensureDirectoriesExist()
 
+        let ext = fileExtension.lowercased()
+        if Self.supportedImageExtensions.contains(ext) {
+            try rememberAnchorWhenSaving(frameID: frameID)
+        }
+
         let fm = FileManager.default
         var archivedURL: URL?
 
         if let existingURL = resolveFrameURL(for: frameID) {
             archivedURL = try archiveExistingFrame(at: existingURL, frameID: frameID)
-            if existingURL.pathExtension.lowercased() != fileExtension.lowercased() {
+            if existingURL.pathExtension.lowercased() != ext {
                 try? fm.removeItem(at: existingURL)
             }
         }
 
-        let targetURL = framesDirectory.appendingPathComponent("\(frameID).\(fileExtension.lowercased())")
+        let targetURL = framesDirectory.appendingPathComponent("\(frameID).\(ext)")
         try data.write(to: targetURL, options: .atomic)
         return FrameSaveResult(frameID: frameID, frameURL: targetURL, archivedPreviousURL: archivedURL)
     }
@@ -242,24 +250,29 @@ public struct ProjectWorkspace: Sendable, Hashable {
         return "references/\(filename)"
     }
 
-    /// Resolves the anchor image URL: prefers `references.anchorImage`, then `keyframes.first`,
-    /// and finally falls back to the earliest existing frame in `frames/` so users can draw any moment first.
+    /// Resolves the explicit reference first, then the selected project frame.
     public func resolveAnchorImageURL(for recipe: Recipe) -> URL? {
-        if let rel = recipe.references?.anchorImage, !rel.isEmpty {
-            let url = resolveRelativePath(rel)
-            if FileManager.default.fileExists(atPath: url.path) {
-                return url
-            }
+        resolveExplicitAnchorImageURL(for: recipe)
+            ?? resolveAnchorFrameID(for: recipe).flatMap { resolveFrameURL(for: $0) }
+    }
+
+    /// Resolves the selected project frame, using the first available recipe frame for legacy projects.
+    public func resolveAnchorFrameID(for recipe: Recipe) -> String? {
+        storedAnchorFrameID(for: recipe) ?? legacyAnchorFrameID(for: recipe)
+    }
+
+    func resolveExplicitAnchorImageURL(for recipe: Recipe) -> URL? {
+        guard let path = recipe.references?.anchorImage, !path.isEmpty else { return nil }
+        let url = resolveRelativePath(path)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private func legacyAnchorFrameID(for recipe: Recipe) -> String? {
+        if let firstID = recipe.keyframes.first?.id, resolveFrameURL(for: firstID) != nil {
+            return firstID
         }
-        if let firstID = recipe.keyframes.first?.id, let url = resolveFrameURL(for: firstID) {
-            return url
-        }
-        for kf in recipe.keyframes.sorted(by: { $0.time < $1.time }) {
-            if let url = resolveFrameURL(for: kf.id) {
-                return url
-            }
-        }
-        return nil
+        return recipe.keyframes.sorted(by: { $0.time < $1.time })
+            .first { resolveFrameURL(for: $0.id) != nil }?.id
     }
 
     public func defaultOutputHEICURL(for recipe: Recipe) -> URL {
@@ -278,6 +291,33 @@ public struct ProjectWorkspace: Sendable, Hashable {
     }
 
     // MARK: - Private Helpers
+
+    private func storedAnchorFrameID(for recipe: Recipe) -> String? {
+        guard anchorFrameSelectionIsInWorkspace,
+              let contents = try? String(contentsOf: anchorFrameSelectionURL, encoding: .utf8) else { return nil }
+        let id = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard recipe.keyframes.contains(where: { $0.id == id }), resolveFrameURL(for: id) != nil else { return nil }
+        return id
+    }
+
+    private var anchorFrameSelectionIsInWorkspace: Bool {
+        let root = rootURL.resolvingSymlinksInPath().path
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        return referencesDirectory.resolvingSymlinksInPath().path.hasPrefix(prefix)
+            && anchorFrameSelectionURL.resolvingSymlinksInPath().path.hasPrefix(prefix)
+    }
+
+    private func rememberAnchorWhenSaving(frameID: String) throws {
+        guard let recipe = try? loadRecipe(),
+              recipe.keyframes.contains(where: { $0.id == frameID }),
+              storedAnchorFrameID(for: recipe) == nil else { return }
+        guard anchorFrameSelectionIsInWorkspace else {
+            throw WorkspaceError.pathEscapesWorkspace("references/anchor-frame.txt")
+        }
+        // Pin the choice before publishing a frame that could change the legacy fallback.
+        let anchorID = legacyAnchorFrameID(for: recipe) ?? frameID
+        try Data("\(anchorID)\n".utf8).write(to: anchorFrameSelectionURL, options: .atomic)
+    }
 
     private func validateSafeID(_ frameID: String) throws {
         guard !frameID.isEmpty,

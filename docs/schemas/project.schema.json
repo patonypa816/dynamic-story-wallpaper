@@ -57,7 +57,7 @@
         "holdNightPlateau": {
           "type": ["boolean", "null"],
           "default": true,
-          "description": "In 24-hour lighting mode, holds the night frame static across nightRange to save file size; set false to interpolate across all 24 hours."
+          "description": "In lighting mode, hold the scene at nightRange.start until nightRange.end when the start has a keyframe and no additional scenes fall inside the range. Set false for full-day interpolation."
         },
         "targetFrameCount": {
           "type": "integer",
@@ -71,7 +71,7 @@
         },
         "darkAppearanceFrame": {
           "$ref": "#/$defs/timeOfDay",
-          "description": "Timestamp used for macOS Dark Mode static appearance."
+          "description": "Timestamp used for macOS Dark Mode static appearance. Does not change the midnight schedule."
         }
       }
     },
@@ -118,7 +118,7 @@
       "properties": {
         "anchorImage": {
           "type": ["string", "null"],
-          "description": "Optional workspace-relative path to a user-supplied anchor photo/artwork, e.g. 'references/anchor.png'."
+          "description": "Optional workspace-relative path to an anchor image, e.g. 'references/anchor.png'. When available it overrides the project frame used as the generation reference."
         },
         "characterSheets": {
           "type": "array",

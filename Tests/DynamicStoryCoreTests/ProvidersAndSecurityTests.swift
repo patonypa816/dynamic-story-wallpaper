@@ -168,6 +168,9 @@ func generationOrchestratorWorkflow() async throws {
     #expect(anchorRecords[0].frameID == "k01")
     #expect(anchorRecords[0].mode == "anchor")
 
+    let approvedAnchor = try await GenerationOrchestrator.generate(workspace: ws, provider: provider, anchorOnly: true)
+    #expect(approvedAnchor.isEmpty)
+
     // Rework single frame k01 -> previous version archived
     let reworkRecords = try await GenerationOrchestrator.generate(
         workspace: ws,
@@ -178,11 +181,10 @@ func generationOrchestratorWorkflow() async throws {
     #expect(reworkRecords[0].archivedPreviousPath != nil)
     #expect(try ws.listHistory(for: "k01").count == 1)
 
-    // Generate remaining with skipExisting: true -> must NOT regenerate k01
+    // The default batch fills only the seven missing frames.
     let remainingRecords = try await GenerationOrchestrator.generate(
         workspace: ws,
-        provider: provider,
-        skipExisting: true
+        provider: provider
     )
     #expect(remainingRecords.count == 7)
     #expect(!remainingRecords.contains(where: { $0.frameID == "k01" }))
@@ -303,14 +305,15 @@ func credentialValidatorParsesAvailableModels() async throws {
     #expect(storyRes.availableModels.map(\.id) == ["gemini-4-hydrogen", "gpt-4o"])
 }
 
-@Test("GenerationOrchestrator allows drawing any non-k01 frame first as anchor and edits remaining frames from it")
+@Test("GenerationOrchestrator retains the first non-k01 anchor through failed batches and single-frame rework")
 func orchestratorAllowsAnyFrameFirstAsAnchor() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsw-any-first-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: dir) }
 
     let ws = try ProjectWorkspace.initialize(at: dir, title: "Black Cat", mode: .comic)
-    let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x01])
-    let provider = MockAnchorTrackingImageProvider(payload: fakePNG)
+    let anchorData = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x01])
+    let editData = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x02])
+    let provider = MockAnchorTrackingImageProvider(anchorData: anchorData, editData: editData, editLimit: 1)
 
     // Draw k08 first when frames/ is completely empty (e.g. 03:00 sorted first in sidebar)
     let firstRec = try await GenerationOrchestrator.generate(
@@ -322,27 +325,135 @@ func orchestratorAllowsAnyFrameFirstAsAnchor() async throws {
     #expect(firstRec.count == 1)
     #expect(firstRec[0].frameID == "k08")
     #expect(firstRec[0].mode == "anchor")
+    let approved = try await GenerationOrchestrator.generate(workspace: ws, provider: provider, anchorOnly: true)
+    #expect(approved.isEmpty)
 
-    // Now generate remaining frames with skipExisting: true; k01 must edit from k08 (not fail or re-anchor!)
+    // Save k01 before interrupting the batch so the workspace must remember k08 on reopen.
+    await #expect(throws: MockAnchorTrackingImageProvider.PlannedFailure.self) {
+        _ = try await GenerationOrchestrator.generate(workspace: ws, provider: provider)
+    }
+    #expect(await provider.editAnchors == [anchorData])
+    #expect(ws.resolveFrameURL(for: "k01") != nil)
+    #expect(ws.resolveFrameURL(for: "k02") == nil)
+
+    let reopened = try ProjectWorkspace.open(at: dir)
+    let resumedProvider = MockAnchorTrackingImageProvider(anchorData: anchorData, editData: editData)
     let rest = try await GenerationOrchestrator.generate(
-        workspace: ws,
-        provider: provider,
-        skipExisting: true
+        workspace: reopened,
+        provider: resumedProvider
     )
-    #expect(rest.count == 7)
-    #expect(!rest.contains(where: { $0.frameID == "k08" }))
+    #expect(rest.map(\.frameID) == ["k02", "k03", "k04", "k05", "k06", "k07"])
     #expect(rest.allSatisfy { $0.mode.hasPrefix("edit_from_") })
+    #expect(await resumedProvider.editAnchors == Array(repeating: anchorData, count: 6))
+
+    let rework = try await GenerationOrchestrator.generate(
+        workspace: reopened,
+        provider: resumedProvider,
+        targetFrameID: "k01"
+    )
+    #expect(rework.first?.archivedPreviousPath != nil)
+    #expect(await resumedProvider.editAnchors.last == anchorData)
 }
 
-private struct MockAnchorTrackingImageProvider: ImageEditProvider {
+@Test("An explicit anchor overrides the saved first frame")
+func orchestratorUsesExplicitAnchorWhenSet() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsw-explicit-anchor-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let workspace = try ProjectWorkspace.initialize(at: dir, title: "Explicit Anchor", mode: .comic)
+    let implicitAnchor = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x01])
+    let explicitAnchor = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x02])
+    let provider = MockAnchorTrackingImageProvider(anchorData: implicitAnchor, editData: explicitAnchor)
+    _ = try await GenerationOrchestrator.generate(workspace: workspace, provider: provider, targetFrameID: "k08")
+
+    try explicitAnchor.write(to: workspace.referencesDirectory.appendingPathComponent("provided.png"))
+    var recipe = try workspace.loadRecipe()
+    recipe.references = ReferenceAssetsConfig(anchorImage: "references/provided.png")
+    try workspace.saveRecipe(recipe)
+    _ = try await GenerationOrchestrator.generate(workspace: workspace, provider: provider, targetFrameID: "k01")
+    #expect(await provider.editAnchors == [explicitAnchor])
+
+    recipe.references = nil
+    try workspace.saveRecipe(recipe)
+    _ = try await GenerationOrchestrator.generate(workspace: workspace, provider: provider, targetFrameID: "k02")
+    #expect(await provider.editAnchors == [explicitAnchor, implicitAnchor])
+}
+
+@Test("The first imported frame becomes the anchor and an explicit full batch draws it first")
+func orchestratorKeepsImportedAnchorAndRebuildsAllWithOneAnchor() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsw-imported-anchor-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let workspace = try ProjectWorkspace.initialize(at: dir, title: "Imported Anchor", mode: .comic)
+    let importedAnchor = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x01])
+    let replacementAnchor = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x02])
+    let editData = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x03])
+    try workspace.saveFrameImage(importedAnchor, for: "k08")
+    try workspace.saveFrameImage(editData, for: "k01")
+
+    let provider = MockAnchorTrackingImageProvider(anchorData: replacementAnchor, editData: editData)
+    let complementaryFrames = try await GenerationOrchestrator.generate(workspace: workspace, provider: provider)
+    #expect(complementaryFrames.count == 6)
+    #expect(await provider.editAnchors == Array(repeating: importedAnchor, count: 6))
+
+    let rebuiltFrames = try await GenerationOrchestrator.generate(
+        workspace: workspace,
+        provider: provider,
+        skipExisting: false
+    )
+    #expect(rebuiltFrames.map(\.frameID) == ["k08", "k01", "k02", "k03", "k04", "k05", "k06", "k07"])
+    #expect(rebuiltFrames.allSatisfy { $0.archivedPreviousPath != nil })
+    #expect(Array(await provider.editAnchors.suffix(7)) == Array(repeating: replacementAnchor, count: 7))
+}
+
+@Test("Missing or stale anchor choices fall back to an existing recipe frame", arguments: ["", "k07", "old", "../../k08"])
+func orchestratorRecoversAnchorSelection(selection: String) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsw-anchor-recovery-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let workspace = try ProjectWorkspace.initialize(at: dir, title: "Legacy Anchor", mode: .comic)
+    let selectionURL = workspace.referencesDirectory.appendingPathComponent("anchor-frame.txt")
+    let anchorData = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x01])
+    let editData = Data([0x89, 0x50, 0x4E, 0x47, 0x0A, 0x02])
+    try anchorData.write(to: workspace.framesDirectory.appendingPathComponent("k08.png"))
+    try editData.write(to: workspace.framesDirectory.appendingPathComponent("old.png"))
+    if !selection.isEmpty {
+        try Data(selection.utf8).write(to: selectionURL)
+    }
+    let originalRecipe = try Data(contentsOf: workspace.recipeURL)
+
+    let provider = MockAnchorTrackingImageProvider(anchorData: anchorData, editData: editData)
+    _ = try await GenerationOrchestrator.generate(workspace: workspace, provider: provider, targetFrameID: "k01")
+
+    #expect(await provider.editAnchors == [anchorData])
+    #expect(try String(contentsOf: selectionURL, encoding: .utf8) == "k08\n")
+    #expect(try Data(contentsOf: workspace.recipeURL) == originalRecipe)
+}
+
+private actor MockAnchorTrackingImageProvider: ImageEditProvider {
+    struct PlannedFailure: Error {}
+
     let identifier = "mock-tracking"
-    let payload: Data
+    let anchorData: Data
+    let editData: Data
+    let editLimit: Int?
+    private(set) var editAnchors: [Data] = []
+
+    init(anchorData: Data, editData: Data, editLimit: Int? = nil) {
+        self.anchorData = anchorData
+        self.editData = editData
+        self.editLimit = editLimit
+    }
 
     func generateAnchor(_ request: AnchorGenerationRequest) async throws -> GeneratedImage {
-        GeneratedImage(data: payload, mimeType: "image/png")
+        GeneratedImage(data: anchorData, mimeType: "image/png")
     }
 
     func editFrame(_ request: FrameEditRequest) async throws -> GeneratedImage {
-        GeneratedImage(data: payload, mimeType: "image/png")
+        if let editLimit, editAnchors.count >= editLimit {
+            throw PlannedFailure()
+        }
+        editAnchors.append(request.anchorImage.data)
+        return GeneratedImage(data: editData, mimeType: "image/png")
     }
 }

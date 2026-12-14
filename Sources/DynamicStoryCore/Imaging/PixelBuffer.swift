@@ -122,8 +122,8 @@ public enum ImageCodec {
         try data.write(to: url, options: .atomic)
     }
 
-    /// Translates `image` by `(-dx, -dy)` to cancel measured offset `(dx, dy)` relative to anchor,
-    /// then performs minimal uniform border trim and resamples cleanly back to `(width, height)`.
+    /// Cancels measured offset `(dx, dy)` with a rigid translation. Extend the last valid
+    /// pixels into the exposed border to preserve the original dimensions and interior scale.
     public static func shiftAndRestoreSize(
         _ image: CGImage,
         offsetX dx: Double,
@@ -145,19 +145,40 @@ public enum ImageCodec {
             throw ImagingError.failedToCreateContext(w, h)
         }
 
-        // Uniform scale factor just large enough to hide the shifted edge margins without distortion.
-        let marginX = ceil(abs(dx))
-        let marginY = ceil(abs(dy))
-        let scaleX = Double(w) / max(1.0, Double(w) - 2.0 * marginX)
-        let scaleY = Double(h) / max(1.0, Double(h) - 2.0 * marginY)
-        let scale = max(scaleX, scaleY)
+        let width = Double(w)
+        let height = Double(h)
+        guard abs(dx) < width, abs(dy) < height else { throw ImagingError.failedToCreateImage }
+        ctx.interpolationQuality = dx == dx.rounded() && dy == dy.rounded() ? .none : .high
+        // Canvas Y points up and crop coordinates are measured from the image's top left.
+        ctx.draw(image, in: CGRect(x: -dx, y: dy, width: width, height: height))
 
-        ctx.interpolationQuality = .high
-        ctx.translateBy(x: Double(w) / 2.0, y: Double(h) / 2.0)
-        ctx.scaleBy(x: scale, y: scale)
-        // CoreGraphics Y axis points up, while top-left image offset dy points down.
-        ctx.translateBy(x: -Double(w) / 2.0 - dx, y: -Double(h) / 2.0 + dy)
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        func extend(_ source: CGRect, into border: CGRect) throws {
+            guard let edge = image.cropping(to: source) else { throw ImagingError.failedToCreateImage }
+            ctx.draw(edge, in: border)
+        }
+
+        let sourceX = dx < 0 ? 0 : width - 1
+        let sourceY = dy < 0 ? 0 : height - 1
+        let borderX = dx < 0 ? 0 : width - dx
+        let borderY = dy < 0 ? height + dy : 0
+        if dx != 0 {
+            try extend(
+                CGRect(x: sourceX, y: 0, width: 1, height: height),
+                into: CGRect(x: borderX, y: dy, width: abs(dx), height: height)
+            )
+        }
+        if dy != 0 {
+            try extend(
+                CGRect(x: 0, y: sourceY, width: width, height: 1),
+                into: CGRect(x: -dx, y: borderY, width: width, height: abs(dy))
+            )
+        }
+        if dx != 0 && dy != 0 {
+            try extend(
+                CGRect(x: sourceX, y: sourceY, width: 1, height: 1),
+                into: CGRect(x: borderX, y: borderY, width: abs(dx), height: abs(dy))
+            )
+        }
 
         guard let out = ctx.makeImage() else {
             throw ImagingError.failedToCreateImage

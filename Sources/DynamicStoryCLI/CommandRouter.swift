@@ -437,11 +437,28 @@ enum CommandRouter {
 
     private static func runGenerate(_ raw: [String]) async throws {
         let parsed = try ParsedArgs.parse(raw, valueOptions: ["--frame", "--model", "--api-style", "--size", "--base-url"])
+        if parsed.hasFlag("--help", "-h") {
+            printUsage()
+            return
+        }
         guard let dirPath = parsed.positionals.first else {
             throw CLIFailure(
                 code: "MISSING_ARGUMENT",
                 message: "Project directory path is required.",
-                hint: "Usage: dsw generate <project-dir> [--anchor-only | --frame <id>] [--json]"
+                hint: "Usage: dsw generate <project-dir> [--anchor-only | --frame <id> | --regenerate-all] [--json]"
+            )
+        }
+
+        let targetFrameID = parsed.option("--frame")
+        let anchorOnly = parsed.hasFlag("--anchor-only")
+        let regenerateAll = parsed.hasFlag("--regenerate-all")
+        let explicitSkip = parsed.hasFlag("--skip-existing")
+        let selectionCount = [targetFrameID != nil, anchorOnly, regenerateAll].filter { $0 }.count
+        guard selectionCount <= 1, !(explicitSkip && (targetFrameID != nil || regenerateAll)) else {
+            throw CLIFailure(
+                code: "CONFLICTING_OPTIONS",
+                message: "The requested generation options cannot be combined.",
+                hint: "Use one of --anchor-only, --frame <id>, or --regenerate-all. Generation fills missing frames by default."
             )
         }
 
@@ -490,9 +507,9 @@ enum CommandRouter {
         let records = try await GenerationOrchestrator.generate(
             workspace: ws,
             provider: provider,
-            targetFrameID: parsed.option("--frame"),
-            anchorOnly: parsed.hasFlag("--anchor-only"),
-            skipExisting: parsed.hasFlag("--skip-existing"),
+            targetFrameID: targetFrameID,
+            anchorOnly: anchorOnly,
+            skipExisting: !regenerateAll,
             imageSizeOverride: sizeOverride
         ) { current, total, frameID in
             if !asJSON {
@@ -516,7 +533,8 @@ enum CommandRouter {
             ),
             asJSON: asJSON
         ) {
-            records.map { "Generated \($0.frameID) (\($0.mode)) -> \($0.outputPath)" }.joined(separator: "\n")
+            if records.isEmpty { return "No missing frames to generate." }
+            return records.map { "Generated \($0.frameID) (\($0.mode)) -> \($0.outputPath)" }.joined(separator: "\n")
         }
     }
 
@@ -705,9 +723,9 @@ enum CommandRouter {
             let mb = Double(report.fileSizeBytes) / (1024.0 * 1024.0)
             let metaDesc: String
             if let solar = report.solar {
-                metaDesc = "apple_desktop:solar valid (light=\(solar.lightFrameIndex), dark=\(solar.darkFrameIndex), solarEntries=\(solar.solarEntries.count))"
+                metaDesc = "apple_desktop:solar detected (light=\(solar.lightFrameIndex), dark=\(solar.darkFrameIndex), solarEntries=\(solar.solarEntries.count))"
             } else if let h24 = report.h24 {
-                metaDesc = "apple_desktop:h24 valid (light=\(h24.lightFrameIndex), dark=\(h24.darkFrameIndex), entries=\(h24.timeEntries.count))"
+                metaDesc = "apple_desktop:h24 detected (light=\(h24.lightFrameIndex), dark=\(h24.darkFrameIndex), entries=\(h24.timeEntries.count))"
             } else {
                 metaDesc = "apple_desktop metadata NOT FOUND"
             }
@@ -767,15 +785,16 @@ enum CommandRouter {
           dsw validate <project-dir|project.json> [--json]
           dsw auth <status|set|delete> [gemini|storyteller|openai] [--from-stdin] [--json]
           dsw storyboard <project-dir> --idea "<prompt>" [--mode <lighting|comic>] [--frames <N>] [--json]
-          dsw generate <project-dir> [--anchor-only | --frame <id>] [--model <id>] [--api-style <interactions|generateContent>] [--size <1K|2K|4K>] [--json]
+          dsw generate <project-dir> [--anchor-only | --frame <id> | --regenerate-all] [--model <id>] [--api-style <interactions|generateContent>] [--size <1K|2K|4K>] [--json]
           dsw qa <project-dir> [--auto-align] [--json]
           dsw preview <project-dir> [--contact-sheet] [--safe-area] [--frame <id>] [-o <path.png>] [--json]
-          dsw pack <project-dir> [-o <path.heic>] [--quality <0.1..1.0>] [--auto-align] [--skip-qa] [--json]
+          dsw pack <project-dir> [-o <path.heic>] [--quality <0.1..1.0>] [--auto-align] [--skip-qa (comic only)] [--json]
           dsw inspect <file.heic> [--json]
           dsw export-recipe <project-dir> -o <recipe.json> [--json]
           dsw --version [--json]
 
         Every command supports `--json` for structured machine-readable output.
+        Generate fills missing frames by default. `--skip-existing` is accepted for compatibility.
         """)
     }
 }

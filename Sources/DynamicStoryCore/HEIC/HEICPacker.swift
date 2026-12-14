@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -90,6 +91,7 @@ public enum HEICError: Error, LocalizedError, Sendable {
     case metadataCreationFailed(String)
     case finalizeFailed(URL)
     case inspectionFailed(URL)
+    case verificationFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -101,11 +103,13 @@ public enum HEICError: Error, LocalizedError, Sendable {
         case .destinationCreationFailed(let url):
             return "Failed to create HEIC destination at \(url.path)."
         case .metadataCreationFailed(let detail):
-            return "Failed to build apple_desktop:h24 metadata: \(detail)"
+            return "Failed to build dynamic wallpaper metadata: \(detail)"
         case .finalizeFailed(let url):
             return "Failed to finalize HEIC file at \(url.path)."
         case .inspectionFailed(let url):
             return "Failed to inspect HEIC file at \(url.path)."
+        case .verificationFailed(let detail):
+            return "HEIC verification failed: \(detail)"
         }
     }
 }
@@ -126,37 +130,48 @@ public enum HEICInspector {
         var h24Info: H24MetadataInfo?
         var solarInfo: SolarMetadataInfo?
 
+        // A static HEIC may have neither tag. A present but broken tag must never be
+        // repaired with guessed cover indices or silently shortened schedule entries.
         if let metadata = CGImageSourceCopyMetadataAtIndex(src, 0, nil) {
-            if let tag = CGImageMetadataCopyTagWithPath(metadata, nil, "apple_desktop:h24" as CFString),
-               let base64Str = CGImageMetadataTagCopyValue(tag) as? String,
-               let plistData = Data(base64Encoded: base64Str),
-               let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] {
-                let ap = plist["ap"] as? [String: Any]
-                let lightIdx = (ap?["l"] as? Int) ?? 0
-                let darkIdx = (ap?["d"] as? Int) ?? max(0, count - 1)
-                let tiRaw = plist["ti"] as? [[String: Any]] ?? []
-                let entries: [H24TimeEntry] = tiRaw.compactMap { dict in
-                    guard let idx = dict["i"] as? Int, let t = dict["t"] as? Double else { return nil }
-                    return H24TimeEntry(frameIndex: idx, timeFraction: t)
-                }
-                h24Info = H24MetadataInfo(lightFrameIndex: lightIdx, darkFrameIndex: darkIdx, timeEntries: entries)
+            func payload(_ name: String) throws -> ([String: Any], Int, Int)? {
+                guard let tag = CGImageMetadataCopyTagWithPath(metadata, nil, "apple_desktop:\(name)" as CFString)
+                else { return nil }
+                guard let value = CGImageMetadataTagCopyValue(tag) as? String,
+                      let data = Data(base64Encoded: value),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                      let ap = plist["ap"] as? [String: Any],
+                      let light = ap["l"] as? Int, (0..<count).contains(light),
+                      let dark = ap["d"] as? Int, (0..<count).contains(dark)
+                else { throw HEICError.verificationFailed("Invalid \(name) metadata or cover indices.") }
+                return (plist, light, dark)
             }
 
-            if let tag = CGImageMetadataCopyTagWithPath(metadata, nil, "apple_desktop:solar" as CFString),
-               let base64Str = CGImageMetadataTagCopyValue(tag) as? String,
-               let plistData = Data(base64Encoded: base64Str),
-               let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] {
-                let ap = plist["ap"] as? [String: Any]
-                let lightIdx = (ap?["l"] as? Int) ?? 0
-                let darkIdx = (ap?["d"] as? Int) ?? max(0, count - 1)
-                let siRaw = plist["si"] as? [[String: Any]] ?? []
-                let entries: [SolarEntry] = siRaw.compactMap { dict in
-                    guard let idx = dict["i"] as? Int,
-                          let a = dict["a"] as? Double,
-                          let z = dict["z"] as? Double else { return nil }
-                    return SolarEntry(frameIndex: idx, altitude: a, azimuth: z)
+            if let (plist, light, dark) = try payload("h24") {
+                guard let items = plist["ti"] as? [[String: Any]], !items.isEmpty else {
+                    throw HEICError.verificationFailed("Missing h24 schedule.")
                 }
-                solarInfo = SolarMetadataInfo(lightFrameIndex: lightIdx, darkFrameIndex: darkIdx, solarEntries: entries)
+                var entries: [H24TimeEntry] = []
+                for item in items {
+                    guard let idx = item["i"] as? Int, (0..<count).contains(idx),
+                          let time = item["t"] as? Double, (0..<1).contains(time),
+                          time >= (entries.last?.timeFraction ?? 0)
+                    else { throw HEICError.verificationFailed("Invalid h24 entry at index \(entries.count).") }
+                    entries.append(H24TimeEntry(frameIndex: idx, timeFraction: time))
+                }
+                h24Info = H24MetadataInfo(lightFrameIndex: light, darkFrameIndex: dark, timeEntries: entries)
+            }
+            if let (plist, light, dark) = try payload("solar") {
+                guard let items = plist["si"] as? [[String: Any]], !items.isEmpty else {
+                    throw HEICError.verificationFailed("Missing solar schedule.")
+                }
+                let entries = try items.map { item -> SolarEntry in
+                    guard let idx = item["i"] as? Int, (0..<count).contains(idx),
+                          let altitude = item["a"] as? Double, altitude.isFinite,
+                          let azimuth = item["z"] as? Double, azimuth.isFinite
+                    else { throw HEICError.verificationFailed("Invalid solar entry.") }
+                    return SolarEntry(frameIndex: idx, altitude: altitude, azimuth: azimuth)
+                }
+                solarInfo = SolarMetadataInfo(lightFrameIndex: light, darkFrameIndex: dark, solarEntries: entries)
             }
         }
 
@@ -187,7 +202,12 @@ public enum HEICPacker {
             throw HEICError.invalidRecipe(validation.issues)
         }
 
-        if !skipQA {
+        let destinationURL = outputURL ?? workspace.defaultOutputHEICURL(for: recipe)
+        guard destinationURL.pathExtension.lowercased() == "heic" else {
+            throw HEICError.verificationFailed("The destination must have a .heic extension.")
+        }
+        // Interpolation is safe only after alignment has passed, including CLI exports.
+        if recipe.mode == .lighting || !skipQA {
             let qaReport = try AlignmentQAEngine.evaluate(workspace: workspace, autoAlign: autoAlign)
             guard qaReport.passed else {
                 throw HEICError.qaFailed(qaReport)
@@ -196,7 +216,6 @@ public enum HEICPacker {
 
         let plan = try TimelinePlanner.plan(for: recipe)
         try workspace.ensureDirectoriesExist()
-        let destinationURL = outputURL ?? workspace.defaultOutputHEICURL(for: recipe)
         try FileManager.default.createDirectory(
             at: destinationURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -218,8 +237,15 @@ public enum HEICPacker {
             }
         }
 
+        guard let source = cgImages[plan.frames[0].fromFrameID] else {
+            throw WorkspaceError.frameNotFound(plan.frames[0].fromFrameID)
+        }
+        // Stage on the same volume, so the final rename is atomic even when replacing a file.
+        let stagingURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".dsw-\(UUID().uuidString).heic")
+        defer { try? FileManager.default.removeItem(at: stagingURL) }
         guard let dest = CGImageDestinationCreateWithURL(
-            destinationURL as CFURL,
+            stagingURL as CFURL,
             UTType.heic.identifier as CFString,
             plan.frames.count,
             nil
@@ -266,7 +292,9 @@ public enum HEICPacker {
             throw HEICError.finalizeFailed(destinationURL)
         }
 
-        let inspection = try HEICInspector.inspect(url: destinationURL)
+        let inspection = try verifyAndCommit(
+            staged: stagingURL, to: destinationURL, plan: plan, width: source.width, height: source.height
+        )
         return PackResult(
             outputPath: destinationURL.path,
             fileSizeBytes: inspection.fileSizeBytes,
@@ -275,6 +303,42 @@ public enum HEICPacker {
             height: inspection.height,
             mode: recipe.mode,
             inspection: inspection
+        )
+    }
+
+    static func verifyAndCommit(
+        staged: URL, to destination: URL, plan: TimelinePlan, width: Int, height: Int
+    ) throws -> HEICInspectionReport {
+        let actual = try HEICInspector.inspect(url: staged)
+        guard actual.frameCount == plan.frames.count, actual.fileSizeBytes > 0,
+              actual.width == width, actual.height == height else {
+            throw HEICError.verificationFailed("Image count or dimensions differ from the render plan.")
+        }
+        switch plan.driver {
+        case .time:
+            let expected = H24MetadataInfo(
+                lightFrameIndex: plan.lightAppearanceFrameIndex, darkFrameIndex: plan.darkAppearanceFrameIndex,
+                timeEntries: plan.timeEntries
+            )
+            guard actual.h24 == expected, actual.solar == nil else {
+                throw HEICError.verificationFailed("Clock schedule or covers differ from the render plan.")
+            }
+        case .solar:
+            let expected = SolarMetadataInfo(
+                lightFrameIndex: plan.lightAppearanceFrameIndex, darkFrameIndex: plan.darkAppearanceFrameIndex,
+                solarEntries: plan.solarEntries
+            )
+            guard actual.solar == expected, actual.h24 == nil else {
+                throw HEICError.verificationFailed("Solar schedule or covers differ from the render plan.")
+            }
+        }
+
+        guard rename(staged.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return HEICInspectionReport(
+            filePath: destination.path, fileSizeBytes: actual.fileSizeBytes, frameCount: actual.frameCount,
+            width: actual.width, height: actual.height, h24: actual.h24, solar: actual.solar
         )
     }
 

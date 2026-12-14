@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 
@@ -111,16 +112,14 @@ public enum AlignmentQAEngine {
         config: AlignmentQAConfig = AlignmentQAConfig()
     ) throws -> QAReport {
         let recipe = try workspace.loadRecipe()
-        let anchorID = recipe.keyframes.first?.id
+        let anchorID = workspace.resolveAnchorFrameID(for: recipe)
 
-        var anchorImage: CGImage?
         var anchorEdgeMap: EdgeMap?
         var expectedWidth: Int?
         var expectedHeight: Int?
 
         if let anchorID, let anchorURL = workspace.resolveFrameURL(for: anchorID) {
             let img = try ImageCodec.loadCGImage(at: anchorURL)
-            anchorImage = img
             expectedWidth = img.width
             expectedHeight = img.height
             if recipe.mode == .lighting {
@@ -153,17 +152,14 @@ public enum AlignmentQAEngine {
             }
 
             let img = try ImageCodec.loadCGImage(at: frameURL)
-            if expectedWidth == nil {
-                expectedWidth = img.width
-                expectedHeight = img.height
-                anchorImage = img
-                if recipe.mode == .lighting {
-                    anchorEdgeMap = try makeEdgeMap(from: img)
-                }
-            }
-
             if img.width != expectedWidth || img.height != expectedHeight {
                 rejectedCount += 1
+                let message: String
+                if let expectedWidth, let expectedHeight {
+                    message = "Resolution \(img.width)x\(img.height) does not match anchor \(expectedWidth)x\(expectedHeight)."
+                } else {
+                    message = "Anchor frame is unavailable for comparison."
+                }
                 results.append(FrameQAResult(
                     frameID: kf.id,
                     status: .rejected,
@@ -174,7 +170,7 @@ public enum AlignmentQAEngine {
                     offsetMagnitude: 0,
                     edgeSimilarity: 0,
                     appliedAutoAlign: false,
-                    message: "Resolution \(img.width)x\(img.height) does not match anchor \(expectedWidth ?? 0)x\(expectedHeight ?? 0)."
+                    message: message
                 ))
                 continue
             }
@@ -196,7 +192,7 @@ public enum AlignmentQAEngine {
             }
 
             // Lighting mode: measure edge-gradient displacement against anchor.
-            guard let refMap = anchorEdgeMap, let refImg = anchorImage else {
+            guard let refMap = anchorEdgeMap else {
                 rejectedCount += 1
                 results.append(FrameQAResult(
                     frameID: kf.id,
@@ -214,7 +210,6 @@ public enum AlignmentQAEngine {
             }
 
             let measurement = try measureDisplacement(
-                referenceImage: refImg,
                 referenceEdgeMap: refMap,
                 targetImage: img,
                 maxRadiusPx: config.maxSearchRadiusPx
@@ -302,7 +297,7 @@ public enum AlignmentQAEngine {
             }
         }
 
-        let passed = (rejectedCount == 0 && missingCount == 0 && needsAutoAlignCount == 0)
+        let passed = anchorID != nil && rejectedCount == 0 && missingCount == 0 && needsAutoAlignCount == 0
         return QAReport(
             mode: recipe.mode,
             anchorFrameID: anchorID,
@@ -325,7 +320,6 @@ public enum AlignmentQAEngine {
     ) throws -> (dx: Double, dy: Double, similarity: Double) {
         let refMap = try makeEdgeMap(from: referenceImage)
         return try measureDisplacement(
-            referenceImage: referenceImage,
             referenceEdgeMap: refMap,
             targetImage: targetImage,
             maxRadiusPx: maxRadiusPx
@@ -337,176 +331,220 @@ public enum AlignmentQAEngine {
     private struct EdgeMap {
         let width: Int
         let height: Int
-        let scaleFromOriginal: Double
         let magnitudes: [Float]
     }
 
-    private static func makeEdgeMap(from image: CGImage, maxWidth: Int = 640) throws -> EdgeMap {
-        let origW = image.width
-        let origH = image.height
-        let scale = origW > maxWidth ? Double(maxWidth) / Double(origW) : 1.0
-        let w = max(8, Int((Double(origW) * scale).rounded()))
-        let h = max(8, Int((Double(origH) * scale).rounded()))
+    private struct Offset {
+        let x: Int
+        let y: Int
 
-        var gray = [UInt8](repeating: 0, count: w * h)
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(
-            data: &gray,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else {
-            throw ImagingError.failedToCreateContext(w, h)
+        static let zero = Offset(x: 0, y: 0)
+
+        var squaredLength: Int { x * x + y * y }
+    }
+
+    private static func makeEdgeMap(from image: CGImage) throws -> EdgeMap {
+        let width = image.width
+        let height = image.height
+        var gray = [UInt8](repeating: 0, count: width * height)
+        try gray.withUnsafeMutableBytes { bytes in
+            guard let ctx = CGContext(
+                data: bytes.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else {
+                throw ImagingError.failedToCreateContext(width, height)
+            }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         }
-        ctx.interpolationQuality = .medium
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
 
-        var mags = [Float](repeating: 0, count: w * h)
-        for y in 1..<(h - 1) {
-            let row = y * w
-            let prev = (y - 1) * w
-            let next = (y + 1) * w
-            for x in 1..<(w - 1) {
-                let tl = Float(gray[prev + x - 1])
-                let tc = Float(gray[prev + x])
-                let tr = Float(gray[prev + x + 1])
-                let ml = Float(gray[row + x - 1])
-                let mr = Float(gray[row + x + 1])
-                let bl = Float(gray[next + x - 1])
-                let bc = Float(gray[next + x])
-                let br = Float(gray[next + x + 1])
-
-                let gx = -tl + tr - 2 * ml + 2 * mr - bl + br
-                let gy = -tl - 2 * tc - tr + bl + 2 * bc + br
-                mags[row + x] = hypot(gx, gy)
+        // Keep the Sobel calculation at native resolution. Reuse scratch rows so a 5K frame
+        // does not require allocating a full-size image for each gradient direction.
+        let bandHeight = min(128, height)
+        let pixelCount = width * height
+        let rowBytes = width * MemoryLayout<Float>.stride
+        let luminance = UnsafeMutablePointer<Float>.allocate(capacity: pixelCount)
+        let gradientX = UnsafeMutablePointer<Float>.allocate(capacity: width * bandHeight)
+        let gradientY = UnsafeMutablePointer<Float>.allocate(capacity: width * bandHeight)
+        defer {
+            luminance.deallocate()
+            gradientX.deallocate()
+            gradientY.deallocate()
+        }
+        gray.withUnsafeBufferPointer {
+            vDSP_vfltu8($0.baseAddress!, 1, luminance, 1, vDSP_Length(pixelCount))
+        }
+        var source = vImage_Buffer(
+            data: luminance,
+            height: vImagePixelCount(height),
+            width: vImagePixelCount(width),
+            rowBytes: rowBytes
+        )
+        let kernelX: [Float] = [-1, 0, 1, -2, 0, 2, -1, 0, 1]
+        let kernelY: [Float] = [-1, -2, -1, 0, 0, 0, 1, 2, 1]
+        let flags = vImage_Flags(kvImageEdgeExtend)
+        var magnitudes = [Float](repeating: 0, count: pixelCount)
+        try magnitudes.withUnsafeMutableBufferPointer { result in
+            for y in stride(from: 0, to: height, by: bandHeight) {
+                let rows = min(bandHeight, height - y)
+                var xBand = vImage_Buffer(
+                    data: gradientX,
+                    height: vImagePixelCount(rows),
+                    width: vImagePixelCount(width),
+                    rowBytes: rowBytes
+                )
+                var yBand = xBand
+                yBand.data = UnsafeMutableRawPointer(gradientY)
+                let startRow = vImagePixelCount(y)
+                guard
+                    vImageConvolve_PlanarF(&source, &xBand, nil, 0, startRow, kernelX, 3, 3, 0, flags) == kvImageNoError,
+                    vImageConvolve_PlanarF(&source, &yBand, nil, 0, startRow, kernelY, 3, 3, 0, flags) == kvImageNoError
+                else {
+                    throw ImagingError.failedToCreateImage
+                }
+                vDSP_vdist(gradientX, 1, gradientY, 1, result.baseAddress! + y * width, 1, vDSP_Length(width * rows))
             }
         }
-
-        return EdgeMap(width: w, height: h, scaleFromOriginal: scale, magnitudes: mags)
+        return EdgeMap(width: width, height: height, magnitudes: magnitudes)
     }
 
     private static func measureDisplacement(
-        referenceImage: CGImage,
-        referenceEdgeMap refMap: EdgeMap,
+        referenceEdgeMap ref: EdgeMap,
         targetImage: CGImage,
         maxRadiusPx: Int
     ) throws -> (dx: Double, dy: Double, similarity: Double) {
-        let tgtMap = try makeEdgeMap(from: targetImage)
-        let searchRadius = max(2, Int(ceil(Double(maxRadiusPx) * refMap.scaleFromOriginal)))
+        let width = ref.width
+        let height = ref.height
+        guard width == targetImage.width, height == targetImage.height else { return (0, 0, 0) }
 
-        let coarse = searchBestOffset(ref: refMap, tgt: tgtMap, radius: searchRadius)
-        let invScale = 1.0 / refMap.scaleFromOriginal
-        let coarseDX = Double(coarse.dx) * invScale
-        let coarseDY = Double(coarse.dy) * invScale
-
-        // When downscaled significantly (e.g. 5K -> 640px), refine around a full-res center crop for 1px accuracy.
-        if refMap.scaleFromOriginal < 0.75 {
-            let cropSize = min(640, min(referenceImage.width, referenceImage.height) - 2 * maxRadiusPx - 8)
-            if cropSize >= 128 {
-                let cx = (referenceImage.width - cropSize) / 2
-                let cy = (referenceImage.height - cropSize) / 2
-                let cropRect = CGRect(x: cx, y: cy, width: cropSize, height: cropSize)
-                if let refCrop = referenceImage.cropping(to: cropRect),
-                   let tgtCrop = targetImage.cropping(to: cropRect) {
-                    let fullRef = try makeEdgeMap(from: refCrop, maxWidth: cropSize)
-                    let fullTgt = try makeEdgeMap(from: tgtCrop, maxWidth: cropSize)
-                    let centerX = Int(coarseDX.rounded())
-                    let centerY = Int(coarseDY.rounded())
-                    let fineRadius = max(3, Int(ceil(invScale)) + 1)
-                    let refined = searchBestOffset(
-                        ref: fullRef,
-                        tgt: fullTgt,
-                        centerX: centerX,
-                        centerY: centerY,
-                        radius: fineRadius
-                    )
-                    // Use full-frame coarse similarity so local uniform crops don't distort global similarity.
-                    return (Double(refined.dx), Double(refined.dy), max(coarse.similarity, refined.similarity))
-                }
-            }
+        let target = try makeEdgeMap(from: targetImage)
+        let radius = max(0, min(maxRadiusPx, (min(width, height) - 3) / 2))
+        let margin = radius + 1
+        guard width > 2 * margin, height > 2 * margin else {
+            return (0, 0, ref.magnitudes == target.magnitudes ? 1 : 0)
         }
 
-        return (coarseDX, coarseDY, coarse.similarity)
-    }
+        let best = ref.magnitudes.withUnsafeBufferPointer { refBuffer in
+            target.magnitudes.withUnsafeBufferPointer { targetBuffer in
+                let a = refBuffer.baseAddress!
+                let b = targetBuffer.baseAddress!
+                let refSamples = strongestEdges(in: a, width: width, height: height, margin: margin)
+                let targetSamples = strongestEdges(in: b, width: width, height: height, margin: margin)
 
-    private static func searchBestOffset(
-        ref: EdgeMap,
-        tgt: EdgeMap,
-        centerX: Int = 0,
-        centerY: Int = 0,
-        radius: Int
-    ) -> (dx: Int, dy: Int, similarity: Double) {
-        let w = ref.width
-        let h = ref.height
-        let marginX = max(2, abs(centerX) + radius + 2)
-        let marginY = max(2, abs(centerY) + radius + 2)
-
-        guard w > 2 * marginX + 4, h > 2 * marginY + 4 else {
-            return (0, 0, 1.0)
-        }
-
-        func evaluateRange(cx: Int, cy: Int, r: Int, shiftStep: Int, pixelStride: Int) -> (dx: Int, dy: Int, similarity: Double) {
-            var bestDX = cx
-            var bestDY = cy
-            var bestScore = -1.0
-
-            ref.magnitudes.withUnsafeBufferPointer { refBuf in
-                tgt.magnitudes.withUnsafeBufferPointer { tgtBuf in
-                    let pRef = refBuf.baseAddress!
-                    let pTgt = tgtBuf.baseAddress!
-
-                    var dy = cy - r
-                    while dy <= cy + r {
-                        var dx = cx - r
-                        while dx <= cx + r {
-                            var dot: Double = 0
-                            var normA: Double = 0
-                            var normB: Double = 0
-
-                            var y = marginY
-                            while y < h - marginY {
-                                let rowRef = y * w
-                                let rowTgt = (y + dy) * w
-                                var x = marginX
-                                while x < w - marginX {
-                                    let a = Double(pRef[rowRef + x])
-                                    let b = Double(pTgt[rowTgt + x + dx])
-                                    dot += a * b
-                                    normA += a * a
-                                    normB += b * b
-                                    x += pixelStride
-                                }
-                                y += pixelStride
-                            }
-
-                            let denom = sqrt(normA * normB)
-                            let score: Double = denom < 1e-6
-                                ? ((dx == 0 && dy == 0) ? 1.0 : 0.99)
-                                : (dot / denom)
-
-                            if score > bestScore {
-                                bestScore = score
-                                bestDX = dx
-                                bestDY = dy
-                            }
-                            dx += shiftStep
+                var hypotheses: [(offset: Offset, score: Double)] = []
+                for dy in -radius...radius {
+                    for dx in -radius...radius {
+                        let shift = dy * width + dx
+                        var agreement = EdgeAgreement()
+                        for i in refSamples {
+                            agreement.add(Double(a[i]), Double(b[i + shift]))
                         }
-                        dy += shiftStep
+                        for i in targetSamples {
+                            agreement.add(Double(a[i - shift]), Double(b[i]))
+                        }
+                        hypotheses.append((Offset(x: dx, y: dy), agreement.score))
                     }
                 }
+                hypotheses.sort { lhs, rhs in
+                    if lhs.score == rhs.score {
+                        return lhs.offset.squaredLength < rhs.offset.squaredLength
+                    }
+                    return lhs.score > rhs.score
+                }
+
+                // Sparse evidence proposes integer shifts. Only whole-frame correlation sets the
+                // final similarity, so even a perfect local match cannot hide other changed areas.
+                func scoreWholeFrame(_ offset: Offset) -> Double {
+                    let start = margin * width + margin
+                    let shift = offset.y * width + offset.x
+                    let rowLength = vDSP_Length(width - 2 * margin)
+                    var agreement = EdgeAgreement()
+                    for row in 0..<(height - 2 * margin) {
+                        let index = start + row * width
+                        let refRow = a + index
+                        let targetRow = b + index + shift
+                        var dot: Float = 0
+                        var leftEnergy: Float = 0
+                        var rightEnergy: Float = 0
+                        vDSP_dotpr(refRow, 1, targetRow, 1, &dot, rowLength)
+                        vDSP_svesq(refRow, 1, &leftEnergy, rowLength)
+                        vDSP_svesq(targetRow, 1, &rightEnergy, rowLength)
+                        agreement.dot += Double(dot)
+                        agreement.leftEnergy += Double(leftEnergy)
+                        agreement.rightEnergy += Double(rightEnergy)
+                    }
+                    return agreement.score
+                }
+
+                var bestOffset = Offset.zero
+                var bestScore = scoreWholeFrame(bestOffset)
+                for (offset, _) in hypotheses.prefix(3) where offset.squaredLength != 0 {
+                    let score = scoreWholeFrame(offset)
+                    if score > bestScore + 1e-6
+                        || (abs(score - bestScore) <= 1e-6 && offset.squaredLength < bestOffset.squaredLength) {
+                        bestOffset = offset
+                        bestScore = score
+                    }
+                }
+                return (bestOffset, bestScore)
             }
-            return (bestDX, bestDY, max(0.0, min(1.0, bestScore)))
+        }
+        return (Double(best.0.x), Double(best.0.y), best.1)
+    }
+
+    /// Native pixel coordinates of an edge in each textured tile, spread across the frame.
+    /// Sampling both images gives added and removed structure equal opportunity to affect search.
+    private static func strongestEdges(
+        in edges: UnsafePointer<Float>,
+        width: Int,
+        height: Int,
+        margin: Int
+    ) -> [Int] {
+        let tileSize = max(8, max(width, height) / 64)
+        var positions: [Int] = []
+        for y in stride(from: margin, to: height - margin, by: tileSize) {
+            for x in stride(from: margin, to: width - margin, by: tileSize) {
+                let columns = vDSP_Length(min(tileSize, width - margin - x))
+                var peak: Float = 0
+                var position = 0
+                for row in y..<min(y + tileSize, height - margin) {
+                    let start = row * width + x
+                    var rowPeak: Float = 0
+                    var rowPosition: vDSP_Length = 0
+                    vDSP_maxvi(edges + start, 1, &rowPeak, &rowPosition, columns)
+                    if rowPeak > peak {
+                        peak = rowPeak
+                        position = start + Int(rowPosition)
+                    }
+                }
+                if peak > 0 {
+                    positions.append(position)
+                }
+            }
+        }
+        return positions
+    }
+
+    private struct EdgeAgreement {
+        var dot = 0.0
+        var leftEnergy = 0.0
+        var rightEnergy = 0.0
+
+        mutating func add(_ left: Double, _ right: Double) {
+            dot += left * right
+            leftEnergy += left * left
+            rightEnergy += right * right
         }
 
-        if radius > 4 {
-            // Coarse-to-fine search keeps Debug & 5K runtime fast while preserving exact 1px accuracy.
-            let coarse = evaluateRange(cx: centerX, cy: centerY, r: radius, shiftStep: 2, pixelStride: 2)
-            let fineR = min(2, radius)
-            return evaluateRange(cx: coarse.dx, cy: coarse.dy, r: fineR, shiftStep: 1, pixelStride: 1)
+        var score: Double {
+            if leftEnergy == 0 || rightEnergy == 0 {
+                return leftEnergy == rightEnergy ? 1 : 0
+            }
+            return min(1, dot / sqrt(leftEnergy * rightEnergy))
         }
-        return evaluateRange(cx: centerX, cy: centerY, r: radius, shiftStep: 1, pixelStride: 1)
     }
 }

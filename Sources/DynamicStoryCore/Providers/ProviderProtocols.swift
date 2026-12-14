@@ -258,7 +258,7 @@ public enum GenerationOrchestrator {
         provider: any ImageEditProvider,
         targetFrameID: String? = nil,
         anchorOnly: Bool = false,
-        skipExisting: Bool = false,
+        skipExisting: Bool = true,
         imageSizeOverride: ImageSizePreset? = nil,
         onProgress: (@Sendable (Int, Int, String) -> Void)? = nil,
         onFrameCompleted: (@Sendable (GeneratedFrameRecord) -> Void)? = nil
@@ -269,22 +269,33 @@ public enum GenerationOrchestrator {
             throw HEICError.invalidRecipe(validation.issues)
         }
 
-        let targetFrames: [KeyframeSpec]
+        let explicitAnchorURL = workspace.resolveExplicitAnchorImageURL(for: recipe)
+        var anchorFrameID = workspace.resolveAnchorFrameID(for: recipe)
+        var anchorURL = explicitAnchorURL ?? anchorFrameID.flatMap { workspace.resolveFrameURL(for: $0) }
+
+        let fillsMissingFrames = targetFrameID == nil && skipExisting
+        let plannedFrames: [KeyframeSpec]
         if let targetFrameID {
             guard let match = recipe.keyframes.first(where: { $0.id == targetFrameID }) else {
                 throw WorkspaceError.frameNotFound(targetFrameID)
             }
-            targetFrames = [match]
+            plannedFrames = [match]
         } else if anchorOnly {
-            guard let first = recipe.keyframes.first else {
+            guard let frame = recipe.keyframes.first(where: { $0.id == anchorFrameID }) ?? recipe.keyframes.first else {
                 throw WorkspaceError.frameNotFound("empty")
             }
-            targetFrames = [first]
-        } else if skipExisting {
-            targetFrames = recipe.keyframes.filter { workspace.resolveFrameURL(for: $0.id) == nil }
+            plannedFrames = [frame]
+        } else if !skipExisting, explicitAnchorURL == nil,
+                  let anchorFrame = recipe.keyframes.first(where: { $0.id == anchorFrameID }) {
+            // Rebuild the selected anchor first so every dependent edit sees its new version.
+            plannedFrames = [anchorFrame] + recipe.keyframes.filter { $0.id != anchorFrame.id }
         } else {
-            targetFrames = recipe.keyframes
+            plannedFrames = recipe.keyframes
         }
+        let targetFrames = fillsMissingFrames
+            ? plannedFrames.filter { workspace.resolveFrameURL(for: $0.id) == nil }
+            : plannedFrames
+        guard !targetFrames.isEmpty else { return [] }
 
         let imageSize = imageSizeOverride ?? recipe.canvas.imageSize ?? .k2
         let characterRefs: [ReferenceImageInput] = try (recipe.references?.characterSheets ?? []).compactMap { rel in
@@ -294,41 +305,27 @@ public enum GenerationOrchestrator {
         }
 
         var records: [GeneratedFrameRecord] = []
-        let firstID = recipe.keyframes.first?.id
+        var cachedAnchor: ReferenceImageInput?
 
         for (stepIdx, kf) in targetFrames.enumerated() {
             try Task.checkCancellation()
-            onProgress?(stepIdx + 1, targetFrames.count, kf.id)
-
-            let isAnchorFrame = (kf.id == firstID)
-            let userAnchorURL: URL? = recipe.references?.anchorImage.flatMap { rel in
-                let url = workspace.resolveRelativePath(rel)
-                return FileManager.default.fileExists(atPath: url.path) ? url : nil
+            if fillsMissingFrames, workspace.resolveFrameURL(for: kf.id) != nil { continue }
+            if anchorURL == nil, let existingFrameID = workspace.resolveAnchorFrameID(for: recipe) {
+                anchorFrameID = existingFrameID
+                anchorURL = workspace.resolveFrameURL(for: existingFrameID)
             }
+            onProgress?(stepIdx + 1, targetFrames.count, kf.id)
 
             let generated: GeneratedImage
             let operationMode: String
-            let existingAnchorURL = userAnchorURL ?? workspace.resolveAnchorImageURL(for: recipe)
-            let currentFrameURL = workspace.resolveFrameURL(for: kf.id)
-            let isRedrawingSelfAsOnlyAnchor = (userAnchorURL == nil && existingAnchorURL != nil && existingAnchorURL == currentFrameURL)
+            let redrawsAnchor = explicitAnchorURL == nil && anchorFrameID == kf.id
 
-            if existingAnchorURL == nil || isRedrawingSelfAsOnlyAnchor {
-                let prompt = PromptComposer.compose(recipe: recipe, keyframe: kf, isAnchor: true)
-                generated = try await provider.generateAnchor(AnchorGenerationRequest(
-                    prompt: prompt,
-                    aspectRatio: recipe.canvas.aspectRatio,
-                    imageSize: imageSize,
-                    referenceImages: characterRefs
-                ))
-                operationMode = "anchor"
-            } else {
-                guard let anchorURL = existingAnchorURL else {
-                    throw WorkspaceError.frameNotFound(firstID ?? "anchor")
-                }
-                let anchorInput = try ReferenceImageInput.fromFile(url: anchorURL, label: "anchor")
+            if let anchorURL, !redrawsAnchor {
+                let anchorInput = try cachedAnchor ?? ReferenceImageInput.fromFile(url: anchorURL, label: "anchor")
+                cachedAnchor = anchorInput
 
                 var prevInput: ReferenceImageInput?
-                if !isAnchorFrame && kf.reference == .anchorAndPrevious,
+                if kf.reference == .anchorAndPrevious,
                    let kfPos = recipe.keyframes.firstIndex(where: { $0.id == kf.id }),
                    kfPos > 0 {
                     let prevID = recipe.keyframes[kfPos - 1].id
@@ -347,14 +344,29 @@ public enum GenerationOrchestrator {
                     characterReferences: characterRefs
                 ))
                 operationMode = prevInput == nil ? "edit_from_anchor" : "edit_from_anchor_and_prev"
+            } else {
+                let prompt = PromptComposer.compose(recipe: recipe, keyframe: kf, isAnchor: true)
+                generated = try await provider.generateAnchor(AnchorGenerationRequest(
+                    prompt: prompt,
+                    aspectRatio: recipe.canvas.aspectRatio,
+                    imageSize: imageSize,
+                    referenceImages: characterRefs
+                ))
+                operationMode = "anchor"
             }
 
             try Task.checkCancellation()
+            if fillsMissingFrames, workspace.resolveFrameURL(for: kf.id) != nil { continue }
             let saved = try workspace.saveFrameImage(
                 generated.data,
                 for: kf.id,
                 fileExtension: generated.preferredFileExtension
             )
+            if operationMode == "anchor" {
+                anchorFrameID = kf.id
+                anchorURL = saved.frameURL
+                cachedAnchor = nil
+            }
             let record = GeneratedFrameRecord(
                 frameID: kf.id,
                 outputPath: saved.frameURL.path,

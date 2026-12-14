@@ -185,7 +185,15 @@ struct ContentView: View {
         let lightCoverID = closestFrameID(to: store.recipe?.schedule.lightAppearanceFrame, in: frames)
         let darkCoverID = closestFrameID(to: store.recipe?.schedule.darkAppearanceFrame, in: frames)
 
-        return List(selection: $store.selectedFrameID) {
+        // The List writes on user selection. Timeline highlights only update the getter.
+        let selection = Binding<String?>(
+            get: { store.selectedFrameID },
+            set: { newID in
+                guard let frame = frames.first(where: { $0.id == newID }) else { return }
+                store.selectFrame(frame)
+            }
+        )
+        return List(selection: selection) {
             Section {
                 ForEach(Array(frames.enumerated()), id: \.element.id) { idx, kf in
                     sidebarFrameRow(
@@ -280,9 +288,6 @@ struct ContentView: View {
             }
         }
         .listStyle(.sidebar)
-        .onChange(of: store.selectedFrameID) { _, newID in
-            store.handleSidebarSelectionChange(newID)
-        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
                 Divider()
@@ -360,7 +365,7 @@ struct ContentView: View {
                         }
                         .studioPrimaryButton()
                         .controlSize(.small)
-                        .disabled(store.isBusy)
+                        .disabled(store.isBusy || store.isGeneratingFrames)
                     } else {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
@@ -514,7 +519,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(store.isBusy)
+                    .disabled(store.isBusy || store.isGeneratingFrames)
                     .help(store.t("检测各帧与底图的像素偏移（⇧⌘K）", "Check frame alignment against anchor (⇧⌘K)"))
 
                     Button {
@@ -527,7 +532,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(store.isBusy)
+                    .disabled(store.isBusy || store.isGeneratingFrames)
                     .help(store.t("自动修正 6 像素以内的微小偏移（⌥⌘K）", "Automatically align minor shifts (⌥⌘K)"))
                 }
             }
@@ -810,7 +815,8 @@ struct ContentView: View {
                         .opacity(weight)
                 }
             }
-            .compositingGroup()
+            // Match the exporter's linear-light interpolation. Keep the guides outside the blend.
+            .drawingGroup(colorMode: .linear)
             .overlay {
                 if store.showSafeAreaOverlay {
                     SafeAreaOverlayView(language: store.appLanguage)

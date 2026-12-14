@@ -37,7 +37,7 @@
 ```text
 <project-dir>/
 ├── project.json          # 唯一项目配方（符合 schema v1，严禁含任何 API Key）
-├── references/           # 可选：用户导入的自有母图（Anchor）或角色/风格参考卡
+├── references/           # 可选的自有母图、角色/风格卡，以及本项目的 anchor-frame.txt 母图帧 ID
 ├── frames/               # 当前生效关键帧（如 k01.png, k02.png ...）
 ├── history/              # 单帧返工的历史候选图（history/<frameId>/<timestamp>_vN.png）
 ├── previews/             # 接触表（contact-sheet.png）、安全区叠加预览、QA 可视化图
@@ -53,16 +53,19 @@
 ## 3. 双渲染管线与核心画质工艺
 
 两条管线均原生支持两种创作起点：
-1. **AI 从零生成**：根据 `styleBible` 与第一帧提示词生成母图（Anchor）。
+1. **AI 从零生成**：根据 `styleBible` 与选定帧的提示词生成母图（Anchor），可以从任意一幕开始。
 2. **自有原图起步**：导入用户自己的照片或画作（存放于 `references/`）作为母图（Anchor）或角色设定卡，直接基于真实画面生成 24 小时动态壁纸。
+
+App 或 CLI 首次保存关键帧时，将项目母图的帧 ID 写入 `references/anchor-frame.txt`。续画、跨进程重开与对齐 QA 均沿用该帧。生图时，用户明确指定且可用的 `references.anchorImage` 优先于项目母图。旧项目、直接复制素材的项目或母图记录已失效的项目，优先使用配方首帧，缺失时采用时间最早的已有帧。该本地记录不随纯净配方分享。
 
 ### 3.1 光影线（`mode: "lighting"`）
 - **适用场景**：固定机位风景、室内窗景、桌面/静物的晨昼暮夜连续光影演变。
 - **生成策略**：仅生成少量关键帧（通常 `4 ~ 8` 帧），在 **Linear RGB 线性光空间**进行多线程插值，补足至目标帧数（如 `24` 或 `48` 帧）；夜间平台期复用同一纯夜帧以显著控制 `.heic` 体积。
+- **时间轴一致性**：预览和封装共用同一采样算法。排程优先保留关键帧原时刻，其余名额用于补帧。开启夜间静止、静止起点有对应关键帧且区间内没有其他关键帧时，保持该帧到恢复时刻，再向下一幕过渡。若夜间另有关键帧，则保留其变化。午夜续接上一幕，静态封面不改变动态播放顺序。太阳模式下的预览时刻用于编排，实际切换由系统决定。
 - **智能分级对齐 QA（核心工艺）**：
   基于边缘梯度位移搜索与结构一致性检测，对比每张关键帧与母图（Anchor）的偏移量：
   - **通过（`offset ≤ 1px`）**：直接进入线性光补帧。
-  - **自动微调对齐（`1px < offset ≤ 6px`，纯刚体平移且边缘结构一致）**：引擎可执行平移微调与安全裁切复原，在 QA 报告中明示记录修正量（允许通过配置或 CLI 参数关闭自动纠偏）。
+  - **自动微调对齐（`1px < offset ≤ 6px`，纯刚体平移且边缘结构一致）**：引擎可执行原分辨率平移微调，仅以边缘像素补齐露出的窄边带，在 QA 报告中明示记录修正量（允许通过配置或 CLI 参数关闭自动纠偏）。
   - **拦截返工（`offset > 6px` 或检测到结构变形/内容漂移）**：标红报错并阻止盲目补帧，引导用户或 Agent 触发单帧重绘，杜绝插值重影。
 
 ### 3.2 漫画线（`mode: "comic"`）
@@ -105,11 +108,11 @@
   - `dsw init <dir> --mode <lighting|comic>`：初始化标准透明项目文件夹与模板 `project.json`。
   - `dsw validate <project.json> [--json]`：校验 Schema、时间合法性、帧引用完整性。
   - `dsw auth <set|status|delete>`：读写 macOS Keychain 凭据（`status` 仅返回是否已配置，绝不打印明文）。
-  - `dsw generate <project-dir> [--frame <id>] [--anchor-only] [--json]`：调用内置画师适配器出图（支持仅出母图与单帧返工，自动归档旧版本至 `history/`）。
+  - `dsw generate <project-dir> [--anchor-only | --frame <id> | --regenerate-all] [--json]` 默认仅补缺帧，兼容 `--skip-existing`。已有项目母图时 `--anchor-only` 跳过。指定 `--frame` 可绘制或重画单帧，整批重画需显式使用 `--regenerate-all`。替换的旧图自动归档至 `history/`。
   - `dsw qa <project-dir> [--auto-align] [--json]`：执行分辨率检查、光影线边缘梯度位移检测与可选微平移对齐，输出逐帧 QA 报告。
   - `dsw preview <project-dir> --contact-sheet [--safe-area] [--json]`：生成带时间戳与安全区参考线的网格总览图，供多模态 Agent 单次读图完成全局视觉审片。
-  - `dsw pack <project-dir> [-o <path.heic>] [--json]`：执行光影线补帧或漫画线切幕封装，输出 `.heic` 并自检 `apple_desktop:h24` 元数据完整性。
-  - `dsw inspect <file.heic> [--json]`：解析任意 `.heic` 内的 `apple_desktop:h24` 时间表与帧信息，用于验收。
+  - `dsw pack <project-dir> [-o <path.heic>] [--json]`：执行光影线补帧或漫画线切幕封装。光影线始终执行对齐检查，`--skip-qa` 仅对漫画线生效。先在目标目录写临时文件，回读核对尺寸、帧数、静态封面和完整的 `h24` 或 `solar` 排程，再原子替换目标 `.heic`。
+  - `dsw inspect <file.heic> [--json]`：读取文件内的 `apple_desktop:h24` 或 `apple_desktop:solar` 排程与帧信息，检查已有标签的条目与索引。静态图可以没有动态标签。文件检查和实际桌面切换应分别验收。
 
 ### 5.3 双通道出图支持
 - **内置出图通道**：通过 `dsw generate` 调用配置好的 BYOK 生图 API（如 Gemini）。

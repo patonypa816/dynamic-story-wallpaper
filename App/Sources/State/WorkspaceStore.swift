@@ -161,7 +161,6 @@ final class WorkspaceStore {
     var settingsStatusMessage: String?
     var settingsStatusIsError: Bool = false
 
-    private var isSyncingSelectionFromTimeline = false
     private var playbackTask: Task<Void, Never>?
     private var generationTask: Task<Void, Never>?
     private var bannerDismissTask: Task<Void, Never>?
@@ -518,9 +517,7 @@ final class WorkspaceStore {
         self.recipe = loaded
         self.hasUnsavedChanges = false
         self.currentMinute = Double(loaded.schedule.lightAppearanceFrame.minutesSinceMidnight)
-        isSyncingSelectionFromTimeline = true
         self.selectedFrameID = self.currentCanvasSample?.activeFrameID ?? loaded.keyframes.first?.id
-        isSyncingSelectionFromTimeline = false
         self.qaReport = nil
         self.lastPackResult = nil
         reloadFromDisk()
@@ -529,6 +526,7 @@ final class WorkspaceStore {
 
     func reloadFromDisk(forceRecipeReload: Bool = false) {
         guard let ws = workspace else { return }
+        lastPackResult = nil
         if forceRecipeReload {
             autoSaveTask?.cancel()
             hasUnsavedChanges = false
@@ -584,6 +582,7 @@ final class WorkspaceStore {
     /// Marks the in-memory recipe as modified and schedules a quiet debounced auto-save
     /// so user edits persist smoothly and stay synced with `dsw` CLI.
     func markRecipeDirty() {
+        lastPackResult = nil
         hasUnsavedChanges = true
         autoSaveTask?.cancel()
         autoSaveTask = Task { [weak self] in
@@ -593,9 +592,10 @@ final class WorkspaceStore {
         }
     }
 
-    func saveCurrentRecipe(silent: Bool = false) {
+    @discardableResult
+    func saveCurrentRecipe(silent: Bool = false) -> Bool {
         autoSaveTask?.cancel()
-        guard let ws = workspace, let recipe else { return }
+        guard let ws = workspace, let recipe else { return false }
         do {
             try ws.saveRecipe(recipe)
             hasUnsavedChanges = false
@@ -604,10 +604,10 @@ final class WorkspaceStore {
             if !silent {
                 showToast(t("已保存修改", "Changes saved"))
             }
+            return true
         } catch {
-            if !silent {
-                errorMessage = error.localizedDescription
-            }
+            errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -630,18 +630,7 @@ final class WorkspaceStore {
     /// Select a keyframe explicitly from user click / keyboard navigation, jumping the timeline to its exact timestamp.
     func selectFrame(_ kf: KeyframeSpec) {
         stopTimelinePlayback()
-        isSyncingSelectionFromTimeline = true
         selectedFrameID = kf.id
-        isSyncingSelectionFromTimeline = false
-        currentMinute = Double(kf.time.minutesSinceMidnight)
-    }
-
-    /// Handles SwiftUI `List(selection:)` changes from both mouse clicks and Up/Down arrow keys.
-    func handleSidebarSelectionChange(_ newID: String?) {
-        guard !isSyncingSelectionFromTimeline,
-              let newID,
-              let kf = sortedKeyframes.first(where: { $0.id == newID }) else { return }
-        stopTimelinePlayback()
         currentMinute = Double(kf.time.minutesSinceMidnight)
     }
 
@@ -662,9 +651,7 @@ final class WorkspaceStore {
         let clamped = max(0.0, min(1439.99, minute))
         currentMinute = clamped
         if let sample = currentCanvasSample, selectedFrameID != sample.activeFrameID {
-            isSyncingSelectionFromTimeline = true
             selectedFrameID = sample.activeFrameID
-            isSyncingSelectionFromTimeline = false
         }
     }
 
@@ -836,9 +823,7 @@ final class WorkspaceStore {
                     let minutesPerTick = 1440.0 / max(2.0, self.playbackDurationSeconds * fps)
                     self.currentMinute = (self.currentMinute + minutesPerTick).truncatingRemainder(dividingBy: 1440.0)
                     if let sample = self.currentCanvasSample, self.selectedFrameID != sample.activeFrameID {
-                        self.isSyncingSelectionFromTimeline = true
                         self.selectedFrameID = sample.activeFrameID
-                        self.isSyncingSelectionFromTimeline = false
                     }
                 }
             }
@@ -909,10 +894,10 @@ final class WorkspaceStore {
     func generateFrames(
         targetFrameID: String? = nil,
         anchorOnly: Bool = false,
-        skipExisting: Bool = false
+        skipExisting: Bool = true
     ) {
-        guard let ws = workspace, let current = recipe, !isGeneratingFrames else { return }
-        saveCurrentRecipe(silent: true)
+        guard let ws = workspace, let current = recipe, !isGeneratingFrames, !isBusy,
+              saveCurrentRecipe(silent: true) else { return }
         errorMessage = nil
 
         // Determine exact frames queued up-front so sidebar/canvas can show local shimmer immediately.
@@ -932,6 +917,7 @@ final class WorkspaceStore {
             return
         }
 
+        lastPackResult = nil
         isGeneratingFrames = true
         generationCompletedCount = 0
         generationTotalCount = plannedFrames.count
@@ -1044,8 +1030,9 @@ final class WorkspaceStore {
     }
 
     func runQA(autoAlign: Bool) {
-        guard let ws = workspace else { return }
-        saveCurrentRecipe(silent: true)
+        guard let ws = workspace, !isGeneratingFrames, !isBusy else { return }
+        lastPackResult = nil
+        guard saveCurrentRecipe(silent: true) else { return }
         isBusy = true
         busyMessage = autoAlign
             ? t("正在检查并自动对齐微小偏移...", "Checking & auto-aligning frames...")
@@ -1085,8 +1072,9 @@ final class WorkspaceStore {
     }
 
     func packHEIC(autoAlign: Bool) {
-        guard let ws = workspace else { return }
-        saveCurrentRecipe(silent: true)
+        guard let ws = workspace, !isGeneratingFrames, !isBusy else { return }
+        lastPackResult = nil
+        guard saveCurrentRecipe(silent: true) else { return }
         isBusy = true
         busyMessage = t("正在合成 macOS 原生动态壁纸...", "Building native macOS dynamic wallpaper...")
         errorMessage = nil
@@ -1105,6 +1093,7 @@ final class WorkspaceStore {
                     }
                 }
                 await MainActor.run {
+                    if autoAlign { self.reloadFromDisk() }
                     self.lastPackResult = result
                     let mb = Double(result.fileSizeBytes) / (1024.0 * 1024.0)
                     let filename = URL(fileURLWithPath: result.outputPath).lastPathComponent
