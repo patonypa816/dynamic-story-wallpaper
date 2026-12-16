@@ -3,6 +3,7 @@ import DynamicStoryCore
 import Foundation
 import ImageIO
 import Observation
+import UniformTypeIdentifiers
 
 enum InspectorTab: String, CaseIterable, Identifiable, Hashable {
     case frame
@@ -65,7 +66,9 @@ final class WorkspaceStore {
         UserDefaults.standard.string(forKey: WorkspaceStore.storytellerBaseURLKey)
             ?? StorytellerPreset.gemini.defaultBaseURL
     }() {
-        didSet { UserDefaults.standard.set(storytellerBaseURL, forKey: Self.storytellerBaseURLKey) }
+        didSet {
+            Self.persistEndpoint(storytellerBaseURL, key: Self.storytellerBaseURLKey)
+        }
     }
 
     var storytellerModel: String = {
@@ -86,7 +89,9 @@ final class WorkspaceStore {
         UserDefaults.standard.string(forKey: WorkspaceStore.imageBaseURLKey)
             ?? ImageProviderPreset.gemini.defaultBaseURL
     }() {
-        didSet { UserDefaults.standard.set(imageBaseURL, forKey: Self.imageBaseURLKey) }
+        didSet {
+            Self.persistEndpoint(imageBaseURL, key: Self.imageBaseURLKey)
+        }
     }
 
     var imageModel: String = {
@@ -145,10 +150,12 @@ final class WorkspaceStore {
     var historyThumbnails: [URL: NSImage] = [:]
     var recentProjects: [RecentProject] = []
     var recentProjectThumbnails: [String: NSImage] = [:]
+    var canvas: FrameCanvas?
     var validationReport: ValidationReport?
     var qaReport: QAReport?
     var lastPackResult: PackResult?
     var credentialStatuses: [CredentialStatus] = []
+    var storedCredentialAccounts: Set<CredentialAccount> = []
     var credentialVerifications: [CredentialAccount: CredentialVerificationResult] = [:]
     var availableModelsByAccount: [CredentialAccount: [ProviderModelOption]] = [:]
     var verifyingAccounts: Set<CredentialAccount> = []
@@ -172,11 +179,14 @@ final class WorkspaceStore {
     private var settingsBannerDismissTask: Task<Void, Never>?
     private var autoSaveTask: Task<Void, Never>?
     private let keychainStore = KeychainCredentialStore()
+    private var verificationIDs: [CredentialAccount: UUID] = [:]
 
     init() {
         loadRecentProjects()
+        // Retire the official endpoint's discontinued default. Leave private gateways untouched.
+        if imagePreset == .openai, effectiveImageBaseURL == OpenAIImageProvider.defaultBaseURL,
+           imageModel == "gpt-image-1" { imageModel = OpenAIImageProvider.defaultModel }
         loadCachedAvailableModels()
-        refreshCredentialStatuses()
         autoOpenCommandLineProjectIfProvided()
     }
 
@@ -237,14 +247,20 @@ final class WorkspaceStore {
     }
 
     func humanQASummary(_ qa: FrameQAResult) -> String {
+        if let target = canvas?.size, let actual = canvas?.dimensions[qa.frameID], actual != target {
+            return t("本幕为 \(actual)，请在「导出」中统一为 \(target)。", "This frame is \(actual). Use Export to fit it to \(target).")
+        }
+        if qa.status == .passed, recipe?.mode == .comic {
+            return t("尺寸一致。请目视检查角色与场景衔接。", "Size matches. Check the characters and scene visually.")
+        }
         if qa.frameID == qaReport?.anchorFrameID {
             return t("基准底图，其余画面会以它的构图为准保持对齐。", "Reference anchor frame for keeping the scene aligned.")
         }
         switch qa.status {
         case .passed:
             return t(
-                String(format: "构图严丝合缝（几乎零偏移，匹配度 %.0f%%），过渡不会重影。", qa.edgeSimilarity * 100),
-                String(format: "Perfectly aligned (%.0f%% match) for ghost-free transitions.", qa.edgeSimilarity * 100)
+                String(format: "对齐检查通过，边缘相似度 %.1f%%。请预览过渡效果。", qa.edgeSimilarity * 100),
+                String(format: "Alignment passed at %.1f%% edge similarity. Preview the transition.", qa.edgeSimilarity * 100)
             )
         case .autoAligned:
             return t(
@@ -257,7 +273,10 @@ final class WorkspaceStore {
                 String(format: "Shifted by %.1f px. Click Auto-Align to fix automatically.", qa.offsetMagnitude)
             )
         case .rejected:
-            return t("构图变化较大，过渡可能会出现重影，建议重新生成这一张。", "Composition drifted too much and may cause ghosting. Redrawing this frame is recommended.")
+            return t(
+                String(format: "偏移 %.1f px，边缘相似度 %.1f%%。请对照母图检查结构和光影，替换或重画这一幕。", qa.offsetMagnitude, qa.edgeSimilarity * 100),
+                String(format: "Shift %.1f px, edge similarity %.1f%%. Check structure and light against the anchor, then replace or redraw this frame.", qa.offsetMagnitude, qa.edgeSimilarity * 100)
+            )
         case .missing:
             return t("这张画面还没有图片。", "No image has been added for this moment yet.")
         }
@@ -273,30 +292,19 @@ final class WorkspaceStore {
     }
 
     func applyStorytellerPreset(_ preset: StorytellerPreset) {
+        guard preset != storytellerPreset else { return }
         storytellerPreset = preset
-        if preset != .other {
-            storytellerBaseURL = preset.defaultBaseURL
-            storytellerModel = preset.defaultModel
-        }
-        credentialVerifications.removeValue(forKey: .storyteller)
-        availableModelsByAccount.removeValue(forKey: .storyteller)
-        persistCachedAvailableModels()
-        if credentialStatuses.first(where: { $0.account == .storyteller })?.configured == true {
-            verifyCredential(for: .storyteller, announceToast: false)
-        }
+        storytellerBaseURL = preset.defaultBaseURL
+        storytellerModel = preset.defaultModel
+        endpointChanged(.storyteller)
     }
 
     func applyImagePreset(_ preset: ImageProviderPreset) {
+        guard preset != imagePreset else { return }
         imagePreset = preset
-        if preset != .other {
-            imageBaseURL = preset.defaultBaseURL
-            imageModel = preset.defaultModel
-        }
-        let account = preset.credentialAccount
-        credentialVerifications.removeValue(forKey: account)
-        if credentialStatuses.first(where: { $0.account == account })?.configured == true {
-            verifyCredential(for: account, announceToast: false)
-        }
+        imageBaseURL = preset.defaultBaseURL
+        imageModel = preset.defaultModel
+        endpointChanged(preset.credentialAccount)
     }
 
     /// Returns available Storyteller models (live-fetched from the API when verified, or curated fallback presets).
@@ -305,7 +313,8 @@ final class WorkspaceStore {
             return (live, true)
         }
         // If Storyteller uses Gemini and user hasn't added a separate storyteller key, reuse Gemini's live chat models.
-        if storytellerPreset == .gemini,
+        if effectiveStorytellerURL == StorytellerPreset.gemini.defaultBaseURL,
+           effectiveImageBaseURL == GeminiImageProvider.defaultBaseURL,
            let geminiLive = availableModelsByAccount[.gemini], !geminiLive.isEmpty {
             let chatModels = geminiLive.filter { !$0.isImageCapable }
             if !chatModels.isEmpty {
@@ -398,7 +407,7 @@ final class WorkspaceStore {
     }
 
     func requestReturnHome() {
-        guard workspace != nil else { return }
+        guard workspace != nil, !isBusy else { return }
         if isGeneratingFrames {
             showConfirmLeaveWhileGenerating = true
         } else {
@@ -413,7 +422,7 @@ final class WorkspaceStore {
         stopTimelinePlayback()
         autoSaveTask?.cancel()
         if let ws = workspace, let currentRecipe = recipe {
-            saveCurrentRecipe(silent: true)
+            guard !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
             let normalizedPath = ws.rootURL.standardizedFileURL.path
             recentProjectThumbnails.removeValue(forKey: normalizedPath)
             recordRecentProject(workspace: ws, recipe: currentRecipe)
@@ -426,6 +435,7 @@ final class WorkspaceStore {
         showConfirmLeaveWhileGenerating = false
         qaReport = nil
         validationReport = nil
+        canvas = nil
         lastPackResult = nil
         frameImages = [:]
         frameThumbnails = [:]
@@ -464,6 +474,7 @@ final class WorkspaceStore {
     // MARK: - Workspace Lifecycle
 
     func promptCreateNewProject(mode: WallpaperMode, driver: ScheduleDriver? = nil) {
+        guard canStartCreation, !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
         let panel = NSOpenPanel()
         panel.title = t(
             "选择一个文件夹来保存这套「\(modeLabel(mode))」壁纸",
@@ -493,6 +504,7 @@ final class WorkspaceStore {
     }
 
     func promptOpenProject() {
+        guard canStartCreation, !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
         let panel = NSOpenPanel()
         panel.title = t("打开壁纸项目文件夹", "Open Wallpaper Project Folder")
         panel.canChooseDirectories = true
@@ -505,6 +517,7 @@ final class WorkspaceStore {
     }
 
     func openProject(at url: URL) {
+        guard canStartCreation, !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
         do {
             let ws = try ProjectWorkspace.open(at: url)
             try loadWorkspace(ws)
@@ -515,10 +528,11 @@ final class WorkspaceStore {
     }
 
     func loadWorkspace(_ ws: ProjectWorkspace) throws {
+        let loaded = try ws.loadRecipe()
         stopTimelinePlayback()
         autoSaveTask?.cancel()
-        let loaded = try ws.loadRecipe()
         self.workspace = ws
+        self.errorMessage = nil
         self.recipe = loaded
         self.hasUnsavedChanges = false
         self.currentMinute = Double(loaded.schedule.lightAppearanceFrame.minutesSinceMidnight)
@@ -550,7 +564,7 @@ final class WorkspaceStore {
 
         for kf in recipe.keyframes {
             if let url = ws.resolveFrameURL(for: kf.id) {
-                // Pre-decode Retina-crisp 2560px stage preview for locked 120Hz scrubbing & 4x lower RAM
+                // Bound the stage preview cache, keeping full-size images on disk.
                 // (HEICPacker & AlignmentQAEngine always read the full-resolution originals directly from disk).
                 if let stageImg = Self.makeFastThumbnail(at: url, maxPixelSize: 2560) ?? NSImage(contentsOf: url) {
                     loadedImages[kf.id] = stageImg
@@ -577,10 +591,46 @@ final class WorkspaceStore {
         historyByFrame = loadedHistory
         historyThumbnails = loadedHistoryThumbs
 
-        let qaFile = ws.previewsDirectory.appendingPathComponent("qa-report.json")
-        if let data = try? Data(contentsOf: qaFile),
-           let decoded = try? JSONDecoder().decode(QAReport.self, from: data) {
-            qaReport = decoded
+        canvas = FrameCanvas(workspace: ws, recipe: recipe)
+        qaReport = ws.recentQAReport(for: recipe)
+    }
+
+    /// Recheck disk files even when the project was last opened before an external edit.
+    func presentExport() {
+        guard canStartCreation, let ws = workspace, let recipe,
+              !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
+        stopTimelinePlayback()
+        guard (try? ws.loadRecipe()) == recipe else {
+            errorMessage = t("磁盘上的分镜已变化，请重新载入项目。", "The storyboard changed on disk. Reload the project.")
+            return
+        }
+        errorMessage = nil
+        validationReport = RecipeValidator.validate(recipe, workspace: ws)
+        canvas = FrameCanvas(workspace: ws, recipe: recipe)
+        qaReport = ws.recentQAReport(for: recipe)
+        showExportSheet = true
+    }
+
+    func fitCanvas(_ reviewed: FrameCanvas) {
+        guard !isBusy, !isGeneratingFrames, let ws = workspace, let recipe,
+              (try? ws.loadRecipe()) == recipe, reviewed == canvas else {
+            errorMessage = t("项目已变化，请重新检查画布。", "The project changed. Check the canvas again.")
+            return
+        }
+        isBusy = true
+        errorMessage = nil
+        busyMessage = t("正在保存原图并统一尺寸…", "Archiving originals and fitting images…")
+        Task {
+            defer { isBusy = false; busyMessage = "" }
+            do {
+                try await Task.detached { try reviewed.fitConflicts(in: ws) }.value
+                guard workspace == ws else { return }
+                reloadFromDisk()
+                showToast(t("已统一尺寸，原图保存在历史记录。", "Images fitted. Originals are in History."))
+            } catch {
+                if workspace == ws { reloadFromDisk() }
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -589,6 +639,7 @@ final class WorkspaceStore {
     func markRecipeDirty() {
         lastPackResult = nil
         hasUnsavedChanges = true
+        qaReport = nil
         autoSaveTask?.cancel()
         autoSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(700))
@@ -605,6 +656,7 @@ final class WorkspaceStore {
             try ws.saveRecipe(recipe)
             hasUnsavedChanges = false
             validationReport = RecipeValidator.validate(recipe, workspace: ws)
+            canvas = FrameCanvas(workspace: ws, recipe: recipe)
             recordRecentProject(workspace: ws, recipe: recipe)
             if !silent {
                 showToast(t("已保存修改", "Changes saved"))
@@ -648,7 +700,7 @@ final class WorkspaceStore {
         selectFrame(frames[nextIndex])
     }
 
-    /// Continuous 120Hz scrubbing entry point — updates preview and active sidebar frame immediately on every drag event.
+    /// Scrubbing updates the preview and active sidebar frame on each drag.
     func scrub(to minute: Double) {
         if isPlayingTimeline {
             stopTimelinePlayback()
@@ -661,19 +713,22 @@ final class WorkspaceStore {
     }
 
     func addKeyframe() {
-        guard var current = recipe else { return }
+        guard let ws = workspace, var current = recipe, canStartCreation else { return }
         var nextNum = current.keyframes.count + 1
         var candidateID = String(format: "k%02d", nextNum)
         let existingIDs = Set(current.keyframes.map(\.id))
-        while existingIDs.contains(candidateID) {
+        while existingIDs.contains(candidateID) || ws.resolveFrameURL(for: candidateID) != nil
+                || FileManager.default.fileExists(atPath: ws.historyDirectory.appendingPathComponent(candidateID).path) {
             nextNum += 1
             candidateID = String(format: "k%02d", nextNum)
         }
         let lastMinutes = current.keyframes.map(\.time.minutesSinceMidnight).max() ?? 480
-        var newMinutes = (lastMinutes + 60) % 1440
+        let preferred = (lastMinutes + 60) % 1440
         let existingMinutes = Set(current.keyframes.map(\.time.minutesSinceMidnight))
-        while existingMinutes.contains(newMinutes) {
-            newMinutes = (newMinutes + 30) % 1440
+        let offsets = stride(from: 0, to: 1440, by: 30).map { $0 } + Array(1..<1440)
+        guard let newMinutes = offsets.lazy.map({ (preferred + $0) % 1440 }).first(where: { !existingMinutes.contains($0) }) else {
+            errorMessage = t("一天内已没有空余分钟。", "All minutes are in use.")
+            return
         }
         let newTime = TimeOfDay(minutesSinceMidnight: newMinutes)
         let newFrame = KeyframeSpec(
@@ -685,7 +740,7 @@ final class WorkspaceStore {
             solarPhase: SolarPhase.inferred(from: newTime)
         )
         current.keyframes.append(newFrame)
-        if current.mode == .comic {
+        if current.mode == .comic || current.schedule.targetFrameCount < current.keyframes.count {
             current.schedule.targetFrameCount = current.keyframes.count
         }
         recipe = current
@@ -695,7 +750,7 @@ final class WorkspaceStore {
     }
 
     func deleteKeyframe(id: String) {
-        guard var current = recipe, current.keyframes.count > 2,
+        guard canStartCreation, var current = recipe, current.keyframes.count > 2,
               let idx = current.keyframes.firstIndex(where: { $0.id == id }) else { return }
         current.keyframes.remove(at: idx)
         if current.mode == .comic {
@@ -749,7 +804,7 @@ final class WorkspaceStore {
     func importFrameImage(for frameID: String) {
         let panel = NSOpenPanel()
         panel.title = t("选择本地图片放入这一幕", "Choose a Local Image for This Moment")
-        panel.allowedContentTypes = [.png, .jpeg, .heic, .webP]
+        panel.allowedContentTypes = [.png, .jpeg, .heic, .webP, .tiff]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
 
@@ -758,25 +813,63 @@ final class WorkspaceStore {
     }
 
     func importFrameImage(from url: URL, for frameID: String) {
-        guard let ws = workspace else { return }
-        let ext = url.pathExtension.lowercased()
-        let allowed = Set(["png", "jpg", "jpeg", "heic", "webp", "tiff", "tif"])
-        guard allowed.contains(ext) else {
-            errorMessage = t("请拖入 PNG、JPG、HEIC 或 WebP 图片文件。", "Please drop a PNG, JPG, HEIC, or WebP image file.")
-            return
-        }
+        guard canStartCreation, let ws = workspace, let recipe,
+              recipe.keyframes.contains(where: { $0.id == frameID }),
+              !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
         do {
-            let data = try Data(contentsOf: url)
-            _ = try ws.saveFrameImage(data, for: frameID, fileExtension: ext == "jpeg" ? "jpg" : ext)
+            let original = try Data(contentsOf: url)
+            guard let source = CGImageSourceCreateWithData(original as CFData, nil),
+                  let identifier = CGImageSourceGetType(source) as String?,
+                  let type = UTType(identifier),
+                  [.png, .jpeg, .heic, .webP, .tiff].contains(type),
+                  let loaded = try? ImageCodec.loadCGImage(at: url),
+                  CGImageSourceGetStatus(source) == .statusComplete else {
+                errorMessage = t("请选择可读取的 PNG、JPG、HEIC、TIFF 或 WebP 图片。", "Choose a readable PNG, JPG, HEIC, TIFF or WebP image.")
+                return
+            }
+            let current = FrameCanvas(workspace: ws, recipe: recipe)
+            let actual = FrameSize(width: loaded.width, height: loaded.height)
+            let target = current.size ?? recipe.keyframes.compactMap { current.dimensions[$0.id] }.first
+            var data = original
+            var ext = type.preferredFilenameExtension ?? "png"
+            if let target, target != actual, current.dimensions.keys.contains(where: { $0 != frameID }) {
+                let alert = NSAlert()
+                alert.messageText = t("将 \(actual) 放入 \(target) 画布？", "Fit \(actual) to the \(target) canvas?")
+                alert.informativeText = t(
+                    "将等比缩放并从中心裁切，边缘可能被裁去。只修改项目副本，已有画面会保留在历史记录中。",
+                    "Scales proportionally and crops the edges around the center. The source is untouched and any previous frame is kept in History."
+                )
+                let fitted = try ImageCodec.centerCrop(loaded, to: target)
+                let previewWidth = min(360.0, 210.0 * CGFloat(target.width) / CGFloat(target.height))
+                let preview = NSImageView(frame: NSRect(x: 0, y: 0, width: previewWidth,
+                                                       height: previewWidth * CGFloat(target.height) / CGFloat(target.width)))
+                preview.image = NSImage(cgImage: fitted, size: .zero)
+                preview.imageScaling = .scaleProportionallyUpOrDown
+                alert.accessoryView = preview
+                alert.addButton(withTitle: t("按预览导入", "Import as Shown"))
+                alert.addButton(withTitle: t("取消", "Cancel")).keyEquivalent = "\u{1b}"
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                data = try ImageCodec.encodePNG(fitted)
+                ext = "png"
+            } else if type == .tiff {
+                data = try ImageCodec.encodePNG(loaded)
+                ext = "png"
+            }
+            guard workspace == ws, self.recipe == recipe, try ws.loadRecipe() == recipe,
+                  current == FrameCanvas(workspace: ws, recipe: recipe) else {
+                errorMessage = t("项目已变化，请重新导入。", "The project changed. Import the image again.")
+                return
+            }
+            try ws.saveFrameImage(data, for: frameID, fileExtension: ext)
             reloadFromDisk()
-            showToast(t("已更新画面（旧版已自动保留在历史记录）", "Updated frame (previous version kept in History)"))
+            showToast(t("已导入画面，源文件保留在原处。", "Image imported. Your source file is unchanged."))
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     func restoreHistoryVersion(_ version: HistoryVersion, for frameID: String) {
-        guard let ws = workspace else { return }
+        guard let ws = workspace, canStartCreation else { return }
         do {
             _ = try ws.restoreHistory(version, for: frameID)
             reloadFromDisk()
@@ -787,8 +880,9 @@ final class WorkspaceStore {
     }
 
     func deleteHistoryVersion(_ version: HistoryVersion, for frameID: String) {
+        guard let ws = workspace, canStartCreation else { return }
         do {
-            try FileManager.default.removeItem(at: version.url)
+            try ws.deleteHistory(version)
             historyThumbnails.removeValue(forKey: version.url)
             reloadFromDisk()
             showToast(t("已删除该历史版本", "Deleted historical version"))
@@ -821,13 +915,18 @@ final class WorkspaceStore {
         } else {
             isPlayingTimeline = true
             playbackTask = Task { [weak self] in
-                let fps = 60.0
-                let tickNanos = UInt64((1.0 / fps) * 1_000_000_000)
+                // Advance by elapsed time so a busy main thread cannot slow the entire day.
+                let clock = ContinuousClock()
+                var previous = clock.now
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: tickNanos)
+                    do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
                     guard let self, self.isPlayingTimeline else { break }
-                    let minutesPerTick = 1440.0 / max(2.0, self.playbackDurationSeconds * fps)
-                    self.currentMinute = (self.currentMinute + minutesPerTick).truncatingRemainder(dividingBy: 1440.0)
+                    let now = clock.now
+                    let elapsed = previous.duration(to: now).components
+                    previous = now
+                    let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) * 1e-18
+                    let delta = seconds * 1440.0 / max(2.0, self.playbackDurationSeconds)
+                    self.currentMinute = (self.currentMinute + delta).truncatingRemainder(dividingBy: 1440.0)
                     if let sample = self.currentCanvasSample, self.selectedFrameID != sample.activeFrameID {
                         self.selectedFrameID = sample.activeFrameID
                     }
@@ -853,6 +952,7 @@ final class WorkspaceStore {
         guard canStartCreation, !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
         stopTimelinePlayback()
         errorMessage = nil
+        refreshCredentialStatuses()
         creationSession = CreationSession(source: workspace, recipe: recipe, idea: idea)
     }
 
@@ -880,8 +980,9 @@ final class WorkspaceStore {
         guard storytellerCredentialReady else {
             throw ProviderError.invalidEndpoint(t("请先设置编剧模型与密钥。", "Set up the storyteller model and key first."))
         }
-        let key = try CredentialResolver(store: keychainStore).resolve(for: .storyteller)
-        return OpenAICompatibleStoryteller(apiKey: key, baseURL: effectiveStorytellerURL, model: effectiveStorytellerModel)
+        let credentials = try endpointCredentials(for: .storyteller)
+        return try OpenAICompatibleStoryteller(apiKey: credentials.resolve(), baseURL: credentials.baseURL,
+                                               model: effectiveStorytellerModel)
     }
 
     func presentQueuedReview() {
@@ -913,21 +1014,43 @@ final class WorkspaceStore {
             errorMessage = issue.message
             return
         }
-        let hasFrame = ws.resolveAnchorFrameID(for: current) != nil
-        let single = targetFrameID ?? (hasFrame ? nil : selectedFrameID ?? current.keyframes.first?.id)
-        let ids = current.keyframes.filter { frame in
-            if let single { return frame.id == single }
-            return ws.resolveFrameURL(for: frame.id) == nil
-        }.map(\.id)
-        guard !ids.isEmpty, hasFrame || single != nil else {
-            showToast(t("无需补画，请检查项目中的画面。", "No missing frames. Check the project images."))
+        let drawingCanvas = FrameCanvas(workspace: ws, recipe: current)
+        guard drawingCanvas.canDraw else {
+            presentExport()
+            errorMessage = t("画布需要处理，尚未发送任何请求。", "Fix the canvas first. No requests were sent.")
             return
         }
-        if let frame = current.keyframes.first(where: { $0.id == single }) { selectFrame(frame) }
-        generationReview = GenerationReview(
-            workspace: ws, recipe: current, frameIDs: ids, isBatch: single == nil,
-            anchorURL: ws.resolveAnchorImageURL(for: current), targetURL: single.flatMap { ws.resolveFrameURL(for: $0) }
-        )
+        let hasFrame = drawingCanvas.anchorID != nil
+        let single = targetFrameID ?? (hasFrame ? nil : selectedFrameID ?? current.keyframes.first?.id)
+        refreshCredentialStatuses()
+        isBusy = true
+        busyMessage = t("正在核对绘制范围和图片…", "Checking the drawing plan and its images…")
+        Task {
+            defer { isBusy = false; busyMessage = "" }
+            do {
+                let (ids, inputs) = try await Task.detached {
+                    let ids = try GenerationOrchestrator.plannedFrameIDs(workspace: ws, recipe: current, targetFrameID: single)
+                    let inputs = try GenerationOrchestrator.reviewImageInputs(
+                        workspace: ws, recipe: current, targetFrameID: single, frameIDs: ids
+                    )
+                    return (ids, inputs)
+                }.value
+                guard workspace == ws, recipe == current, (try? ws.loadRecipe()) == current else {
+                    errorMessage = t("项目已变化，请刷新后重试。", "The project changed. Reload and retry.")
+                    return
+                }
+                guard !ids.isEmpty, hasFrame || single != nil else {
+                    showToast(t("没有需要补画的空白画面。", "There are no missing frames."))
+                    return
+                }
+                if let frame = current.keyframes.first(where: { $0.id == single }) { selectFrame(frame) }
+                generationReview = GenerationReview(
+                    workspace: ws, recipe: current, frameIDs: ids, isBatch: single == nil,
+                    anchorURL: ws.resolveAnchorImageURL(for: current), targetURL: single.flatMap { ws.resolveFrameURL(for: $0) },
+                    inputs: inputs, canvas: drawingCanvas
+                )
+            } catch { errorMessage = error.localizedDescription }
+        }
     }
 
     func confirmGeneration(_ review: GenerationReview, instruction: String = "") {
@@ -937,6 +1060,7 @@ final class WorkspaceStore {
         let current = review.recipe
         let targetFrameID = review.isBatch ? nil : review.frameIDs.first
         guard workspace == ws, recipe == current, (try? ws.loadRecipe()) == current,
+              review.canvas == FrameCanvas(workspace: ws, recipe: current),
               review.anchorURL == ws.resolveAnchorImageURL(for: current),
               review.targetURL == targetFrameID.flatMap({ ws.resolveFrameURL(for: $0) }),
               !review.isBatch || ws.resolveAnchorFrameID(for: current) != nil else {
@@ -960,11 +1084,12 @@ final class WorkspaceStore {
 
         generationTask = Task {
             do {
-                let resolver = CredentialResolver(store: keychainStore)
+                let credentials = try EndpointCredentials(account: selectedPreset.credentialAccount,
+                                                          baseURL: chosenBaseURL, store: keychainStore)
+                let apiKey = try credentials.resolve()
                 let provider: any ImageEditProvider
                 switch selectedPreset {
                 case .gemini:
-                    let apiKey = try resolver.resolve(for: .gemini)
                     provider = GeminiImageProvider(
                         apiKey: apiKey,
                         model: chosenModel,
@@ -972,7 +1097,6 @@ final class WorkspaceStore {
                         baseURL: chosenBaseURL.isEmpty ? GeminiImageProvider.defaultBaseURL : chosenBaseURL
                     )
                 case .openai:
-                    let apiKey = try resolver.resolve(for: .openai)
                     provider = OpenAIImageProvider(
                         identifier: "openai",
                         apiKey: apiKey,
@@ -980,7 +1104,6 @@ final class WorkspaceStore {
                         baseURL: chosenBaseURL.isEmpty ? OpenAIImageProvider.defaultBaseURL : chosenBaseURL
                     )
                 case .other:
-                    let apiKey = try resolver.resolve(for: .customImage)
                     guard !chosenBaseURL.isEmpty else {
                         throw ProviderError.invalidEndpoint("请在「设置 → 生图模型」中填写自定义 API 地址")
                     }
@@ -998,7 +1121,9 @@ final class WorkspaceStore {
                     targetFrameID: targetFrameID,
                     approvedFrameIDs: review.frameIDs,
                     approvedRecipe: current,
+                    approvedImageInputs: review.inputs,
                     redrawInstruction: review.targetURL == nil ? nil : instruction,
+                    canvasPolicy: .fit,
                     onProgress: { _, _, frameID in
                         Task { @MainActor in
                             guard self.generationID == review.id, self.workspace == ws else { return }
@@ -1082,11 +1207,7 @@ final class WorkspaceStore {
         Task.detached { [ws] in
             do {
                 let report = try AlignmentQAEngine.evaluate(workspace: ws, autoAlign: autoAlign)
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-                if let data = try? encoder.encode(report) {
-                    try? data.write(to: ws.previewsDirectory.appendingPathComponent("qa-report.json"), options: .atomic)
-                }
+                try ws.saveQAReport(report)
                 await MainActor.run {
                     self.isBusy = false
                     self.busyMessage = ""
@@ -1120,7 +1241,17 @@ final class WorkspaceStore {
     func packHEIC(autoAlign: Bool) {
         guard let ws = workspace, !isGeneratingFrames, !isBusy else { return }
         lastPackResult = nil
-        guard saveCurrentRecipe(silent: true) else { return }
+        guard !hasUnsavedChanges || saveCurrentRecipe(silent: true) else { return }
+        guard let recipe, (try? ws.loadRecipe()) == recipe else {
+            errorMessage = t("磁盘上的分镜已变化，请重新载入项目。", "The storyboard changed on disk. Reload the project.")
+            return
+        }
+        let latest = FrameCanvas(workspace: ws, recipe: recipe)
+        canvas = latest
+        guard latest.isComplete else {
+            errorMessage = t("请先处理下方画布问题。", "Resolve the canvas issues below first.")
+            return
+        }
         isBusy = true
         busyMessage = t("正在合成 macOS 原生动态壁纸...", "Building native macOS dynamic wallpaper...")
         errorMessage = nil
@@ -1132,6 +1263,7 @@ final class WorkspaceStore {
                     autoAlign: autoAlign
                 ) { cur, total, _ in
                     Task { @MainActor in
+                        guard self.isBusy, self.workspace == ws else { return }
                         self.busyMessage = self.t(
                             "正在合成第 \(cur) / \(total) 帧...",
                             "Encoding frame \(cur) of \(total)..."
@@ -1139,6 +1271,7 @@ final class WorkspaceStore {
                     }
                 }
                 await MainActor.run {
+                    guard self.workspace == ws else { self.isBusy = false; return }
                     if autoAlign { self.reloadFromDisk() }
                     self.lastPackResult = result
                     let mb = Double(result.fileSizeBytes) / (1024.0 * 1024.0)
@@ -1152,7 +1285,15 @@ final class WorkspaceStore {
                 }
             } catch {
                 await MainActor.run {
-                    self.errorMessage = error.localizedDescription
+                    if self.workspace == ws {
+                        self.reloadFromDisk()
+                        if case HEICError.qaFailed(let report) = error {
+                            self.qaReport = report
+                            self.errorMessage = self.t("画面检查未通过，请处理下方标出的画面。", "Review the frames flagged below before exporting.")
+                        } else {
+                            self.errorMessage = error.localizedDescription
+                        }
+                    }
                     self.isBusy = false
                     self.busyMessage = ""
                 }
@@ -1161,7 +1302,7 @@ final class WorkspaceStore {
     }
 
     func exportCleanRecipe() {
-        guard let recipe else { return }
+        guard let workspace, let recipe else { return }
         let panel = NSSavePanel()
         panel.title = t("导出可分享的纯文字配方（不含图片和密钥）", "Export Shareable Recipe (No Images, No API Keys)")
         panel.nameFieldStringValue = "\(ProjectWorkspace.sanitizeFilename(recipe.title, fallback: "recipe")).json"
@@ -1169,13 +1310,12 @@ final class WorkspaceStore {
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            var data = try encoder.encode(recipe.exportSanitized())
-            data.append(0x0A)
-            try data.write(to: url, options: .atomic)
+            try workspace.exportSharedRecipe(recipe, to: url)
             showToast(t("已导出分享配方：\(url.lastPathComponent)", "Exported shareable recipe: \(url.lastPathComponent)"))
             NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch is InvalidRecipeDestination {
+            errorMessage = t("请另选一个 .json 文件。分享副本不能覆盖当前的 project.json 或它的链接。",
+                             "Choose a separate .json file. The share copy cannot replace project.json or its links.")
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1193,32 +1333,60 @@ final class WorkspaceStore {
 
     // MARK: - Keychain Credentials
 
-    func refreshCredentialStatuses() {
-        credentialStatuses = CredentialResolver(store: keychainStore).allStatuses()
-    }
-
-    /// Reads the locally stored Keychain secret for the native Settings password field (never logged or written to disk).
-    func loadKeychainSecretForSettings(for account: CredentialAccount) -> String {
-        (try? keychainStore.getSecret(for: account)) ?? ""
-    }
-
-    func saveKeychainSecret(_ secret: String, for account: CredentialAccount) {
-        do {
-            try keychainStore.setSecret(secret, for: account)
-            refreshCredentialStatuses()
-            credentialVerifications.removeValue(forKey: account)
-            showSettingsFeedback(t("已写入钥匙串，正在验证是否生效...", "Saved to Keychain, verifying..."), isError: false)
-            verifyCredential(for: account, announceToast: true)
-        } catch {
-            errorMessage = error.localizedDescription
-            showSettingsFeedback(error.localizedDescription, isError: true)
+    private static func persistEndpoint(_ value: String, key: String) {
+        if value.isEmpty || (try? ServiceEndpoint.validated(value)) != nil {
+            UserDefaults.standard.set(value, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
         }
     }
 
-    func verifyCredential(for account: CredentialAccount, announceToast: Bool = false) {
+    func endpointCredentials(for account: CredentialAccount) throws -> EndpointCredentials {
+        let address = account == .storyteller ? effectiveStorytellerURL : effectiveImageBaseURL
+        return try EndpointCredentials(account: account, baseURL: address, store: keychainStore)
+    }
+
+    func endpointChanged(_ account: CredentialAccount) {
+        // Discard in-flight results before changing UI state. No credential is sent just by switching.
+        verificationIDs[account] = nil
+        verifyingAccounts.remove(account)
+        credentialVerifications[account] = nil
+        availableModelsByAccount[account] = nil
+        settingsStatusMessage = nil
+        refreshCredentialStatuses()
+    }
+
+    func refreshCredentialStatuses() {
+        let destinations = [CredentialAccount.storyteller, imagePreset.credentialAccount].compactMap {
+            try? endpointCredentials(for: $0)
+        }
+        credentialStatuses = destinations.map { $0.status() }
+        storedCredentialAccounts = Set(destinations.filter(\.hasStoredSecret).map(\.account))
+    }
+
+    /// Retrieve a stored password only on an explicit reveal. Never prefill a different endpoint.
+    func loadKeychainSecretForSettings(for account: CredentialAccount) -> String {
+        (try? endpointCredentials(for: account).getSecret()) ?? ""
+    }
+
+    @discardableResult
+    func saveKeychainSecret(_ secret: String, for account: CredentialAccount) -> Bool {
+        do {
+            try endpointCredentials(for: account).setSecret(secret)
+            refreshCredentialStatuses()
+            credentialVerifications[account] = nil
+            showSettingsFeedback(t("已写入钥匙串，正在验证…", "Saved to Keychain. Verifying…"), isError: false)
+            verifyCredential(for: account, announceToast: true, storedOnly: true)
+            return true
+        } catch {
+            showSettingsFeedback(error.localizedDescription, isError: true)
+            return false
+        }
+    }
+
+    func verifyCredential(for account: CredentialAccount, announceToast: Bool = false, storedOnly: Bool = false) {
         guard !verifyingAccounts.contains(account) else { return }
-        let resolver = CredentialResolver(store: keychainStore)
-        guard let secret = try? resolver.resolve(for: account) else {
+        guard let destination = try? endpointCredentials(for: account) else {
             credentialVerifications[account] = CredentialVerificationResult(
                 account: account,
                 state: .unconfigured,
@@ -1227,33 +1395,20 @@ final class WorkspaceStore {
             return
         }
 
-        let baseURLOverride: String?
-        switch account {
-        case .gemini:
-            let custom = imagePreset == .gemini ? imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            baseURLOverride = custom.isEmpty ? recipe?.providers?.imageProvider.baseURL : custom
-        case .storyteller:
-            let custom = storytellerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            baseURLOverride = custom.isEmpty ? recipe?.providers?.storyteller?.baseURL : custom
-        case .openai:
-            let custom = imagePreset == .openai ? imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            baseURLOverride = custom.isEmpty ? nil : custom
-        case .customImage:
-            let custom = imageBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            baseURLOverride = custom.isEmpty ? nil : custom
-        }
-
+        let checkingInactiveKey = storedOnly && destination.status().source == .environment
+        let verificationID = UUID()
+        verificationIDs[account] = verificationID
         verifyingAccounts.insert(account)
         Task {
-            let result = await CredentialValidator.verify(
-                account: account,
-                apiKey: secret,
-                baseURLOverride: baseURLOverride
-            )
+            let result = await destination.verify(storedOnly: storedOnly)
+            guard self.verificationIDs[account] == verificationID else { return }
+            self.verificationIDs[account] = nil
             self.verifyingAccounts.remove(account)
-            self.credentialVerifications[account] = result
+            guard (try? self.endpointCredentials(for: account).baseURL) == destination.baseURL else { return }
+            // A saved key under an environment override must not change the active models or badge.
+            if !checkingInactiveKey { self.credentialVerifications[account] = result }
 
-            if result.state == .valid, !result.availableModels.isEmpty {
+            if !checkingInactiveKey, result.state == .valid, !result.availableModels.isEmpty {
                 self.availableModelsByAccount[account] = result.availableModels
                 self.persistCachedAvailableModels()
 
@@ -1271,46 +1426,39 @@ final class WorkspaceStore {
             }
 
             if announceToast {
+                let message: String
                 switch result.state {
                 case .valid:
-                    let msText = result.latencyMs.map { " (\($0) ms)" } ?? ""
                     let count = result.availableModels.count
-                    let msg: String
-                    if count > 0 {
-                        msg = self.t(
-                            "密钥验证通过，已拉取 \(count) 个可用模型\(msText)",
-                            "Key verified & loaded \(count) available model(s)\(msText)"
-                        )
-                    } else {
-                        msg = self.t("密钥验证通过，已生效\(msText)", "API key verified and active\(msText)")
-                    }
-                    self.showToast(msg)
-                    self.showSettingsFeedback(msg, isError: false)
+                    message = count > 0
+                        ? self.t("模型列表已返回，共 \(count) 个模型", "Received a list of \(count) models")
+                        : self.t("模型列表已返回，未找到匹配的模型", "Model list received. No matching models.")
+                case .rateLimited:
+                    message = self.t("服务限流（HTTP 429），暂未验证。请稍后手动重试。", "Rate limited (HTTP 429). Unverified. Try again later.")
+                case .unconfirmed:
+                    message = self.t("未收到可识别的模型列表，暂未验证。", "Unverified. No recognizable model list.")
                 case .invalid:
-                    let msg = self.t("密钥已保存但验证未通过，请检查是否复制完整", "Key saved, but authentication failed")
-                    self.showSettingsFeedback(msg, isError: true)
+                    message = self.t("服务拒绝验证，请检查密钥和权限。", "Verification rejected. Check the key and permissions.")
                 case .networkError:
-                    let msg = self.t("密钥已保存，但网络连接失败（请检查网络或代理）", "Key saved, but network check failed")
-                    self.showSettingsFeedback(msg, isError: true)
+                    message = self.t("网络连接失败，请检查网络或代理。", "Network check failed. Check your network or proxy.")
                 case .unconfigured:
-                    break
+                    message = self.t("未能读取待验证的密钥。", "Could not read the key to verify.")
                 }
-            }
-        }
-    }
-
-    func verifyConfiguredCredentialsIfNeeded() {
-        refreshCredentialStatuses()
-        for status in credentialStatuses where status.configured {
-            if credentialVerifications[status.account] == nil && !verifyingAccounts.contains(status.account) {
-                verifyCredential(for: status.account, announceToast: false)
+                let feedback = checkingInactiveKey
+                    ? self.t("钥匙串密钥 · \(message) 当前仍优先使用环境变量。", "Keychain key · \(message) Environment key remains active.")
+                    : message
+                if result.state == .valid { self.showToast(feedback) }
+                self.showSettingsFeedback(feedback, isError: result.state != .valid)
             }
         }
     }
 
     func deleteKeychainSecret(for account: CredentialAccount) {
         do {
-            try keychainStore.deleteSecret(for: account)
+            let credentials = try endpointCredentials(for: account)
+            guard credentials.status().reusedAccount == nil else { return }
+            try credentials.deleteSecret()
+            verificationIDs[account] = nil
             credentialVerifications.removeValue(forKey: account)
             availableModelsByAccount.removeValue(forKey: account)
             persistCachedAvailableModels()
@@ -1325,29 +1473,27 @@ final class WorkspaceStore {
         }
     }
 
-    private static let cachedModelsDefaultsKey = "dsw.cachedAvailableModels.v1"
+    private func modelCacheKey(_ account: CredentialAccount) -> String? {
+        guard let endpoint = try? endpointCredentials(for: account) else { return nil }
+        return "dsw.models.v2.\(account.rawValue).\(endpoint.baseURL)"
+    }
 
     private func loadCachedAvailableModels() {
-        guard let data = UserDefaults.standard.data(forKey: Self.cachedModelsDefaultsKey),
-              let decoded = try? JSONDecoder().decode([String: [ProviderModelOption]].self, from: data) else {
-            return
+        for account in [CredentialAccount.storyteller, imagePreset.credentialAccount] {
+            guard let key = modelCacheKey(account),
+                  let data = UserDefaults.standard.data(forKey: key) else { continue }
+            availableModelsByAccount[account] = try? JSONDecoder().decode([ProviderModelOption].self, from: data)
         }
-        var mapped: [CredentialAccount: [ProviderModelOption]] = [:]
-        for (raw, list) in decoded {
-            if let acc = CredentialAccount(rawValue: raw) {
-                mapped[acc] = list
-            }
-        }
-        availableModelsByAccount = mapped
     }
 
     private func persistCachedAvailableModels() {
-        var raw: [String: [ProviderModelOption]] = [:]
-        for (acc, list) in availableModelsByAccount {
-            raw[acc.rawValue] = list
-        }
-        if let data = try? JSONEncoder().encode(raw) {
-            UserDefaults.standard.set(data, forKey: Self.cachedModelsDefaultsKey)
+        for account in [CredentialAccount.storyteller, imagePreset.credentialAccount] {
+            guard let key = modelCacheKey(account) else { continue }
+            if let list = availableModelsByAccount[account], let data = try? JSONEncoder().encode(list) {
+                UserDefaults.standard.set(data, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
         }
     }
 
@@ -1364,7 +1510,7 @@ final class WorkspaceStore {
 
     // MARK: - Fast ImageIO Thumbnail & Metadata Helpers
 
-    private static func makeFastThumbnail(at url: URL, maxPixelSize: Int) -> NSImage? {
+    static func makeFastThumbnail(at url: URL, maxPixelSize: Int) -> NSImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -1379,12 +1525,7 @@ final class WorkspaceStore {
     }
 
     private static func readPixelDimensions(at url: URL) -> (width: Int, height: Int)? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = props[kCGImagePropertyPixelWidth] as? Int,
-              let height = props[kCGImagePropertyPixelHeight] as? Int else {
-            return nil
-        }
-        return (width, height)
+        guard let size = try? FrameSize.read(at: url) else { return nil }
+        return (size.width, size.height)
     }
 }

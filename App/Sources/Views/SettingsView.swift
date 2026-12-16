@@ -55,30 +55,33 @@ struct SettingsView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .onAppear {
-            loadExistingKeysIntoFields()
-            store.verifyConfiguredCredentialsIfNeeded()
+        .onAppear { store.refreshCredentialStatuses() }
+        .onChange(of: store.storytellerBaseURL) { resetCredentialField(.storyteller) }
+        .onChange(of: store.imageBaseURL) { resetCredentialField(store.imagePreset.credentialAccount) }
+        .onChange(of: store.imagePreset) { old, new in
+            resetCredentialField(old.credentialAccount)
+            resetCredentialField(new.credentialAccount)
         }
+        .onChange(of: store.storytellerPreset) { resetCredentialField(.storyteller) }
         .onDisappear {
+            keyInputs.removeAll()
+            savedKeys.removeAll()
             revealedAccounts.removeAll()
         }
     }
 
-    private var settingsWindowHeight: CGFloat {
-        switch store.selectedSettingsTab {
-        case .general: return 380
-        case .storyteller: return isEditingCustomStorytellerModel ? 510 : 470
-        case .image: return isEditingCustomImageModel ? 550 : 510
-        }
+    private func resetCredentialField(_ account: CredentialAccount) {
+        keyInputs[account] = nil
+        savedKeys[account] = nil
+        revealedAccounts.remove(account)
+        store.endpointChanged(account)
     }
 
-    private func loadExistingKeysIntoFields() {
-        for account in CredentialAccount.allCases {
-            let stored = store.loadKeychainSecretForSettings(for: account)
-            savedKeys[account] = stored
-            if (keyInputs[account] ?? "").isEmpty && !stored.isEmpty {
-                keyInputs[account] = stored
-            }
+    private var settingsWindowHeight: CGFloat {
+        switch store.selectedSettingsTab {
+        case .general: return 530
+        case .storyteller: return isEditingCustomStorytellerModel ? 510 : 470
+        case .image: return isEditingCustomImageModel ? 550 : 510
         }
     }
 
@@ -121,6 +124,16 @@ struct SettingsView: View {
             } header: {
                 Text(store.t("预览工作台", "Studio Preview"))
             }
+
+            Section {
+                Text(store.t("打开项目、预览、检查和导出都在本机完成。示例副本保存在本机的应用支持目录，项目文件可在访达中查看。未集成使用统计。",
+                             "Projects, previews, checks and exports stay on this Mac. Example copies live in Application Support. No analytics are collected."))
+                Text(store.t("保存并验证密钥时会联系所选服务。编剧发送文字，绘制还会发送确认页列出的图片，原图可能含位置等元数据。请先核对服务地址、费用和隐私条款。",
+                             "Saving and verifying a key contacts the selected service. Writing sends text. Drawing can also send listed images, including embedded metadata. Check the address, pricing and privacy terms first."))
+            } header: {
+                Text(store.t("数据与隐私", "Data & Privacy"))
+            }
+            .font(.callout)
 
             Section {
                 LabeledContent(store.t("最近打开的项目", "Recent Projects")) {
@@ -177,9 +190,7 @@ struct SettingsView: View {
                     isCustomMode: $isEditingCustomStorytellerModel,
                     customPlaceholder: store.storytellerPreset.defaultModel.isEmpty ? "model-id" : store.storytellerPreset.defaultModel,
                     onRefresh: {
-                        let hasOwn = store.credentialStatuses.first(where: { $0.account == .storyteller })?.configured == true
-                        let target: CredentialAccount = hasOwn ? .storyteller : (store.storytellerPreset == .gemini ? .gemini : .storyteller)
-                        store.verifyCredential(for: target, announceToast: true)
+                        store.verifyCredential(for: .storyteller, announceToast: true)
                     }
                 )
             } header: {
@@ -201,10 +212,10 @@ struct SettingsView: View {
             credentialSection(
                 account: .storyteller,
                 headerTitle: store.t("编剧 API 密钥", "Storyteller API Key"),
-                placeholder: store.t("输入编剧服务商 API Key（留空自动复用 Gemini / OpenAI 密钥）", "Paste Storyteller API Key (falls back to Gemini/OpenAI key)"),
+                placeholder: store.t("输入当前地址的编剧密钥", "Enter the key for this endpoint"),
                 footerText: store.t(
-                    "保存后自动验证连通性并拉取该 API 下的可用模型列表，密钥仅存本机 macOS 钥匙串。",
-                    "Saving verifies connectivity and loads available models automatically. Stored strictly in macOS Keychain."
+                    "密钥按地址保存在钥匙串。保存时会联网验证。仅在 Gemini 或 OpenAI 官方地址可复用同服务的生图密钥。旧版独立编剧密钥请重新保存。",
+                    "Saving verifies the key online and binds it to this address in Keychain. Official Google and OpenAI endpoints can reuse their own image key. Re-enter older standalone storyteller keys."
                 )
             )
         }
@@ -241,7 +252,7 @@ struct SettingsView: View {
                     isRefreshing: isRefreshing,
                     groupImageCapable: true,
                     isCustomMode: $isEditingCustomImageModel,
-                    customPlaceholder: preset.defaultModel.isEmpty ? "e.g. gpt-image-1 / flux-pro" : preset.defaultModel,
+                    customPlaceholder: preset.defaultModel.isEmpty ? "e.g. gpt-image-2 / flux-pro" : preset.defaultModel,
                     onRefresh: {
                         store.verifyCredential(for: preset.credentialAccount, announceToast: true)
                     }
@@ -276,7 +287,7 @@ struct SettingsView: View {
             } footer: {
                 if choices.isLive {
                     Text(store.t(
-                        "已从当前 API 自动拉取 \(choices.models.count) 个可用模型（推荐生图模型已置顶），切换或保存密钥时自动更新。",
+                        "已从当前 API 自动拉取 \(choices.models.count) 个可用模型（推荐生图模型已置顶），可点击刷新按钮更新。",
                         "Loaded \(choices.models.count) live models from your API (recommended image models listed first)."
                     ))
                 } else if preset == .other {
@@ -302,8 +313,8 @@ struct SettingsView: View {
                 headerTitle: store.t("当前服务商 API 密钥", "Provider API Key"),
                 placeholder: store.t("粘贴该服务商的 API Key", "Paste your API Key for this provider"),
                 footerText: store.t(
-                    "保存后自动验证并拉取可用模型；每个服务商密钥独立保存于本机 macOS 钥匙串（与 dsw CLI 共享）。",
-                    "Saving verifies and fetches available models automatically; each provider key is stored independently in macOS Keychain."
+                    "保存时联网验证，并将密钥与此地址绑定。旧版自定义接口的密钥需在此重新保存。",
+                    "Saving verifies online and binds the key to this endpoint. Re-enter keys for custom endpoints saved before v0.9."
                 )
             )
         }
@@ -432,6 +443,8 @@ struct SettingsView: View {
         let isVerifying = store.verifyingAccounts.contains(account)
         let verification = store.credentialVerifications[account]
         let isRevealed = revealedAccounts.contains(account)
+        let isBound = store.storedCredentialAccounts.contains(account)
+        let isValidEndpoint = (try? store.endpointCredentials(for: account)) != nil
 
         let inputBinding = Binding<String>(
             get: { keyInputs[account] ?? "" },
@@ -450,7 +463,19 @@ struct SettingsView: View {
                 )
             }
 
-            if let verification, verification.state == .invalid || verification.state == .networkError {
+            if !isValidEndpoint {
+                Text(store.t("请填写 HTTPS 地址，不含密钥、查询参数或片段。仅本机可用 HTTP。",
+                             "Use HTTPS without credentials, query or fragment. HTTP is allowed only on loopback."))
+                    .font(.caption).foregroundStyle(.orange)
+            }
+
+            if let variable = status?.environmentVariable, status?.reusedAccount == nil {
+                Text(store.t("当前优先使用 \(variable)。「保存」单独验证新钥匙串密钥。「验证」检查正在使用的环境变量密钥。",
+                             "\(variable) takes priority. Save checks the new Keychain key. Verify checks the active environment key."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            if let verification, verification.state != .valid && verification.state != .unconfigured {
                 Text(humanVerificationHint(verification))
                     .font(.caption)
                     .foregroundStyle(verification.state == .invalid ? .red : .orange)
@@ -463,18 +488,23 @@ struct SettingsView: View {
                             TextField("", text: inputBinding, prompt: Text(placeholder))
                                 .font(.system(.body, design: .monospaced))
                         } else {
-                            SecureField("", text: inputBinding, prompt: Text(placeholder))
+                            SecureField("", text: inputBinding, prompt: Text(isBound ? store.t("已保存，输入新密钥可替换", "Saved. Enter a new key to replace it.") : placeholder))
                         }
                     }
                     .labelsHidden()
                     .textFieldStyle(.plain)
                     .multilineTextAlignment(.leading)
 
-                    if !currentTrimmed.isEmpty {
+                    if !currentTrimmed.isEmpty || isBound {
                         Button {
                             if isRevealed {
                                 revealedAccounts.remove(account)
                             } else {
+                                if currentTrimmed.isEmpty && isBound {
+                                    let current = store.loadKeychainSecretForSettings(for: account)
+                                    keyInputs[account] = current
+                                    savedKeys[account] = current
+                                }
                                 revealedAccounts.insert(account)
                             }
                         } label: {
@@ -499,14 +529,14 @@ struct SettingsView: View {
                 )
 
                 Button(store.t("保存", "Save")) {
-                    store.saveKeychainSecret(currentTrimmed, for: account)
-                    savedKeys[account] = currentTrimmed
-                    keyInputs[account] = currentTrimmed
+                    guard store.saveKeychainSecret(currentTrimmed, for: account) else { return }
+                    savedKeys[account] = nil
+                    keyInputs[account] = nil
                     revealedAccounts.remove(account)
                 }
                 .studioPrimaryButton()
                 .controlSize(.small)
-                .disabled(!hasUnsavedEdit || isVerifying)
+                .disabled(!isValidEndpoint || !hasUnsavedEdit || isVerifying)
 
                 Button(store.t("验证", "Verify")) {
                     store.verifyCredential(for: account, announceToast: true)
@@ -515,7 +545,7 @@ struct SettingsView: View {
                 .controlSize(.small)
                 .disabled(!isConfigured || isVerifying)
 
-                if status?.source == .keychain {
+                if isBound {
                     Button(store.t("清除", "Clear"), role: .destructive) {
                         store.deleteKeychainSecret(for: account)
                         savedKeys[account] = ""
@@ -549,6 +579,9 @@ struct SettingsView: View {
         verification: CredentialVerificationResult?
     ) -> some View {
         let sourceLabel: String = {
+            if let reused = status?.reusedAccount {
+                return store.t("复用 \(reused.rawValue) 生图密钥", "Reusing \(reused.rawValue) image key")
+            }
             if let env = status?.environmentVariable {
                 return store.t("环境变量 \(env)", "Env \(env)")
             }
@@ -578,7 +611,7 @@ struct SettingsView: View {
                 let latency = verification.latencyMs.map { " · \($0) ms" } ?? ""
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark.circle.fill")
-                    Text(store.t("已生效", "Active"))
+                    Text(store.t("已获取列表", "List received"))
                         .fontWeight(.semibold)
                     Text("· \(sourceLabel)\(latency)")
                         .foregroundStyle(.secondary)
@@ -588,6 +621,13 @@ struct SettingsView: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3)
                 .background(Color.green.opacity(0.14), in: Capsule())
+
+            case .rateLimited, .unconfirmed:
+                Text(verification.state == .rateLimited
+                     ? store.t("限流，暂未验证", "Rate limited · Unverified")
+                     : store.t("暂未验证", "Unverified"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
 
             case .invalid:
                 HStack(spacing: 5) {
@@ -633,6 +673,12 @@ struct SettingsView: View {
 
     private func humanVerificationHint(_ result: CredentialVerificationResult) -> String {
         switch result.state {
+        case .rateLimited:
+            return store.t("服务限流（HTTP 429）。密钥保持不变，请稍后手动验证。",
+                           "Rate limited (HTTP 429). Your key is unchanged. Verify again later.")
+        case .unconfirmed:
+            return store.t("接口未返回可识别的模型列表。请核对地址和模型列表支持情况。",
+                           "No recognizable model list. Check the API address and model listing support.")
         case .invalid:
             let code = result.httpStatusCode.map { "（HTTP \($0)）" } ?? ""
             return store.t(

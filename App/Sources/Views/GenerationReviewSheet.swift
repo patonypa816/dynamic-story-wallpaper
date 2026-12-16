@@ -67,7 +67,7 @@ struct GenerationReviewSheet: View {
             }
         }
         .frame(width: 720)
-        .frame(minHeight: 440, idealHeight: isBatch ? 570 : 530, maxHeight: 575)
+        .frame(minHeight: 530, idealHeight: 630, maxHeight: 650)
     }
 
     private func review(recipe: Recipe, workspace: ProjectWorkspace) -> some View {
@@ -76,7 +76,7 @@ struct GenerationReviewSheet: View {
         let profile = costProfile(model: model, size: size)
         let operation = operation(for: recipe, in: workspace)
         let resolvedAnchorURL = workspace.resolveAnchorImageURL(for: recipe)
-        let anchorURL = isBatch ? resolvedAnchorURL : nil
+        let anchorURL = store.generationReview?.targetURL ?? resolvedAnchorURL
         let anchorIsReady = anchorURL != nil && previewedAnchorURL == anchorURL && anchorPreview != nil
         let requestedFrames = Set(frameIDs)
         let moments = store.sortedKeyframes.filter { isBatch || requestedFrames.contains($0.id) }
@@ -93,7 +93,7 @@ struct GenerationReviewSheet: View {
                 ScrollView {
                     HStack(alignment: .top, spacing: 24) {
                         VStack(alignment: .leading, spacing: 18) {
-                            if isBatch {
+                            if anchorURL != nil {
                                 anchorSection(url: anchorURL, isReady: anchorIsReady, recipe: recipe, workspace: workspace)
                                     .id("reviewAnchor")
                             }
@@ -101,6 +101,18 @@ struct GenerationReviewSheet: View {
                                 Label(store.t("将发送 \(count) 张角色参考图", "\(count) character reference(s) will be sent"),
                                       systemImage: "person.crop.square")
                                     .font(.callout)
+                            }
+                            if let files = store.generationReview?.inputs.relativeFiles, !files.isEmpty {
+                                DisclosureGroup(store.t("核对输入文件（\(files.count)）", "Review input files (\(files.count))")) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ForEach(files, id: \.self) { name in
+                                            Text(verbatim: name).font(.system(.caption, design: .monospaced))
+                                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .font(.callout)
                             }
                             recipeGuides(recipe.styleBible)
                         }
@@ -135,7 +147,7 @@ struct GenerationReviewSheet: View {
             footer(
                 operation: operation,
                 providerIsReady: providerIsReady,
-                canConfirm: requestIsAvailable && providerIsReady && (!isBatch || anchorIsReady)
+                canConfirm: requestIsAvailable && providerIsReady && !anchorChanged && (anchorURL == nil ? !isBatch : anchorIsReady)
                     && !store.isBusy && !store.isGeneratingFrames,
                 anchorURL: anchorURL
             )
@@ -162,12 +174,12 @@ struct GenerationReviewSheet: View {
 
             HStack(alignment: .top, spacing: 18) {
                 fact(store.t("生图服务", "Image Service"), value: serviceName)
-                    .frame(width: 155)
+                    .frame(width: 207)
                 fact(store.t("模型", "Model"), value: model.isEmpty ? store.t("未设置", "Unset") : model)
                 fact(store.t("请求尺寸", "Requested Size"), value: size)
-                    .frame(width: 144)
+                    .frame(width: 128)
                 fact(store.t("本次张数", "Images in Request"), value: frameCountLabel)
-                    .frame(width: 105)
+                    .frame(width: 95)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -176,11 +188,25 @@ struct GenerationReviewSheet: View {
     }
 
     private var serviceName: String {
-        if let url = URL(string: store.effectiveImageBaseURL), let host = url.host,
-           host != URL(string: store.imagePreset.defaultBaseURL)?.host {
-            return host
+        guard let url = try? ServiceEndpoint.validated(store.effectiveImageBaseURL), let host = url.host else {
+            return store.t("请检查服务地址", "Check service URL")
         }
-        return store.imagePreset.displayName(in: store.appLanguage)
+        return host + (url.port.map { ":\($0)" } ?? "")
+    }
+
+    private var requestSummary: String {
+        let kinds = store.generationReview?.inputs.kinds ?? []
+        var materials = [store.t("绘制说明", "drawing instructions")]
+        for kind in kinds {
+            switch kind {
+            case .existingFrame: materials.append(store.t("本幕原图", "current image"))
+            case .anchor: materials.append(store.t("母图", "anchor"))
+            case .previousFrame: materials.append(store.t("上一幕", "previous frame"))
+            case .characterReference: materials.append(store.t("角色参考图", "character references"))
+            }
+        }
+        return store.t("确认后向 \(serviceName) 发送" + materials.joined(separator: "、") + "。",
+                       "Confirm to send " + materials.joined(separator: ", ") + " to \(serviceName).")
     }
 
     private func fact(_ title: String, value: String) -> some View {
@@ -256,7 +282,9 @@ struct GenerationReviewSheet: View {
     private func anchorSection(url: URL?, isReady: Bool, recipe: Recipe, workspace: ProjectWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                sectionTitle(store.t("本次使用的母图", "Anchor for This Batch"))
+                sectionTitle(store.generationReview?.targetURL != nil
+                    ? store.t("待修改的原图", "Image to Edit")
+                    : store.t("本次使用的母图", "Anchor Image"))
                 Spacer(minLength: 8)
                 Toggle(store.t("显示桌面安全区", "Show Desktop Safe Area"), isOn: $showSafeArea)
                     .toggleStyle(.checkbox)
@@ -276,21 +304,21 @@ struct GenerationReviewSheet: View {
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 9))
                     .frame(maxWidth: .infinity, maxHeight: 190)
-                    .accessibilityLabel(store.t("用于生成剩余画面的母图", "Anchor used to generate the remaining images"))
+                    .accessibilityLabel(store.t("本次绘制的主输入图", "Primary input image"))
 
                 Text(anchorSource(for: url, recipe: recipe, workspace: workspace))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if anchorChanged {
-                    costHint(store.t("母图已更新。请查看新预览，再确认绘制。", "The anchor has changed. Review the updated preview before confirming."))
+                    costHint(store.t("图片已变化。请取消并重新打开确认页。", "The image changed. Cancel and reopen this review."))
                 }
             } else if let url, previewedAnchorURL != url {
-                ProgressView(store.t("正在读取母图…", "Loading Anchor…"))
+                ProgressView(store.t("正在读取图片…", "Loading Image…"))
                     .controlSize(.small)
                     .frame(maxWidth: .infinity, minHeight: 72)
             } else {
                 Label(
-                    store.t("无法预览本次母图。请返回项目检查参考图。", "The anchor preview is unavailable. Return to the project to check the reference image."),
+                    store.t("无法预览，请返回项目检查原图。", "Preview unavailable. Check the project image."),
                     systemImage: "photo.badge.exclamationmark"
                 )
                 .foregroundStyle(.secondary)
@@ -370,6 +398,10 @@ struct GenerationReviewSheet: View {
 
     private func footer(operation: Operation, providerIsReady: Bool, canConfirm: Bool, anchorURL: URL?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let size = store.generationReview?.canvas.size {
+                costHint(store.t("尺寸不同时将等比缩放并居中裁切为 \(size)，原图留在历史记录。",
+                                 "Different sizes will be scaled and center-cropped to \(size). Originals stay in History."))
+            }
             if !providerIsReady {
                 HStack(spacing: 12) {
                     Label(store.t("请先设置生图模型与密钥。", "Set up the image model and API key first."), systemImage: "gearshape")
@@ -399,13 +431,10 @@ struct GenerationReviewSheet: View {
             .accessibilityElement(children: .combine)
 
             HStack(alignment: .center, spacing: 12) {
-                Text(store.t(
-                    "确认后才会发送生图请求。请求使用的参考图也会发给所选生图服务。",
-                    "Drawing requests are sent after you confirm. The selected service also receives any reference images used by the request."
-                ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Text(requestSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Spacer(minLength: 4)
 
@@ -453,7 +482,7 @@ struct GenerationReviewSheet: View {
             }
             return store.t("本次只试画一张。你可以先检查画风、构图和桌面留白。", "This request draws one trial image. You can check the style, composition, and desktop safe area before continuing.")
         case .draw: return store.t("本次绘制所选的空白画面。", "This request draws the selected empty frame.")
-        case .redraw: return store.t("新图生成后会替换当前画面，当前版本会保存在历史记录里。", "The new image replaces the current one when it finishes. The current version stays in History.")
+        case .redraw: return store.t("以这一幕的原图为第一张编辑输入。成功后替换这一幕，旧版保留在历史记录。", "Edit this frame using its current image as the primary input. The previous version stays in History.")
         case .batch: return store.t("确认母图和分镜后补齐缺少的画面。取消可返回项目修改。", "Confirm the anchor and storyboard to draw the missing frames. Cancel to return to the project and make changes.")
         }
     }
@@ -477,13 +506,16 @@ struct GenerationReviewSheet: View {
         case .gemini:
             return "\((canvas.imageSize ?? .k2).rawValue) · \(canvas.aspectRatio)"
         case .openai, .other:
-            let size = OpenAIImageProvider.requestedSize(for: canvas.aspectRatio)
+            let size = OpenAIImageProvider.requestedSize(for: canvas.aspectRatio, model: store.effectiveImageModel)
             return "\(size.replacingOccurrences(of: "x", with: " × ")) px"
         }
     }
 
     private func anchorSource(for url: URL, recipe: Recipe, workspace: ProjectWorkspace) -> String {
-        if let referencePath = recipe.references?.anchorImage, workspace.resolveRelativePath(referencePath) == url {
+        if store.generationReview?.targetURL == url {
+            return store.t("本幕原图 · 安全区标线不会发送", "Current image · Guides are never sent")
+        }
+        if let referencePath = recipe.references?.anchorImage, (try? workspace.resolveReferenceImageURL(referencePath)) == url {
             return store.t("已导入的母图参考", "Imported Anchor Reference")
         }
         if let frameID = workspace.resolveAnchorFrameID(for: recipe),

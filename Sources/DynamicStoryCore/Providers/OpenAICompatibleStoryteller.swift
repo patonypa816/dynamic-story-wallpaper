@@ -124,10 +124,7 @@ public struct OpenAICompatibleStoryteller: StorytellerProvider {
     }
 
     private func completeJSON(systemPrompt: String, brief: CreativeBrief) async throws -> Data {
-        let urlString = "\(baseURL)/chat/completions"
-        guard let url = URL(string: urlString) else {
-            throw ProviderError.invalidEndpoint(urlString)
-        }
+        let url = try ServiceEndpoint.validated(baseURL).appendingPathComponent("chat/completions")
         let userMessage = String(decoding: try JSONEncoder().encode(brief), as: UTF8.self)
         let payload: [String: Any] = [
             "model": model,
@@ -145,16 +142,7 @@ public struct OpenAICompatibleStoryteller: StorytellerProvider {
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
 
-        let resp = try await transport.send(req)
-        guard (200..<300).contains(resp.statusCode) else {
-            let rawText = String(data: resp.body, encoding: .utf8) ?? "<binary error>"
-            let safeText = SecretRedactor.redact(String(rawText.prefix(500)), secrets: [apiKey])
-            throw ProviderError.httpError(
-                statusCode: resp.statusCode,
-                message: safeText,
-                hint: "Check storyteller baseURL, model, and API key via `dsw auth status`."
-            )
-        }
+        let resp = try await transport.sendProviderRequest(req)
 
         guard let root = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any],
               let choices = root["choices"] as? [[String: Any]],
@@ -164,6 +152,9 @@ public struct OpenAICompatibleStoryteller: StorytellerProvider {
             throw ProviderError.invalidResponse("Missing choices[0].message.content in storyteller response.")
         }
 
+        guard apiKey.isEmpty || !content.contains(apiKey) else {
+            throw ProviderError.invalidResponse("The response contained credentials and was discarded.")
+        }
         return Data(stripMarkdownFence(content).utf8)
     }
 

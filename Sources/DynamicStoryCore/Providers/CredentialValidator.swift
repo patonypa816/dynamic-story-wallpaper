@@ -3,6 +3,8 @@ import Foundation
 public enum CredentialVerificationState: String, Sendable, Hashable, Codable {
     case valid
     case invalid
+    case rateLimited = "rate_limited"
+    case unconfirmed
     case networkError = "network_error"
     case unconfigured
 }
@@ -70,91 +72,69 @@ public enum CredentialValidator {
             )
         }
 
-        let endpointURL: URL?
-        var headers: [String: String] = [:]
-
+        let defaultBaseURL: String
         switch account {
-        case .gemini:
-            let base = (baseURLOverride ?? GeminiImageProvider.defaultBaseURL)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            endpointURL = URL(string: "\(base)/v1beta/models?pageSize=200")
-            headers["x-goog-api-key"] = trimmedKey
-
-        case .storyteller:
-            let base = (baseURLOverride ?? "https://generativelanguage.googleapis.com/v1beta/openai")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            endpointURL = URL(string: "\(base)/models")
-            headers["Authorization"] = "Bearer \(trimmedKey)"
-
-        case .openai:
-            let base = (baseURLOverride ?? "https://api.openai.com/v1")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            endpointURL = URL(string: "\(base)/models")
-            headers["Authorization"] = "Bearer \(trimmedKey)"
-
-        case .customImage:
-            guard let customBase = baseURLOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !customBase.isEmpty else {
-                return CredentialVerificationResult(
-                    account: account,
-                    state: .invalid,
-                    message: "Please configure a custom API Base URL first."
-                )
-            }
-            let base = customBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            endpointURL = URL(string: "\(base)/models")
-            headers["Authorization"] = "Bearer \(trimmedKey)"
+        case .gemini: defaultBaseURL = GeminiImageProvider.defaultBaseURL
+        case .storyteller: defaultBaseURL = StorytellerConfig().baseURL
+        case .openai: defaultBaseURL = OpenAIImageProvider.defaultBaseURL
+        case .customImage: defaultBaseURL = ""
         }
-
-        guard let url = endpointURL else {
+        guard let base = try? ServiceEndpoint.validated(baseURLOverride ?? defaultBaseURL) else {
             return CredentialVerificationResult(
-                account: account,
-                state: .invalid,
-                message: "Invalid API endpoint URL."
+                account: account, state: .invalid, message: "Invalid API endpoint URL."
             )
         }
-
+        let url = account == .gemini
+            ? base.appendingPathComponent("v1beta/models").appending(queryItems: [URLQueryItem(name: "pageSize", value: "200")])
+            : base.appendingPathComponent("models")
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        for (k, v) in headers {
-            request.setValue(v, forHTTPHeaderField: k)
+        if account == .gemini {
+            request.setValue(trimmedKey, forHTTPHeaderField: "x-goog-api-key")
+        } else {
+            request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
         }
 
         let started = Date()
         do {
-            let response = try await transport.send(request)
+            let response = try await transport.sendWithoutErrorDetails(request)
             let latency = Int(Date().timeIntervalSince(started) * 1000.0)
 
             switch response.statusCode {
             case 200..<300:
-                let models = parseAvailableModels(from: response.body, account: account)
-                let countNote = models.isEmpty ? "" : ", \(models.count) models"
+                guard let list = modelList(from: response.body) else {
+                    return CredentialVerificationResult(
+                        account: account, state: .unconfirmed, httpStatusCode: response.statusCode,
+                        latencyMs: latency, message: "No recognizable model list. Check the API address and model listing support."
+                    )
+                }
+                let models = parseAvailableModels(in: list, account: account).filter {
+                    !$0.id.contains(trimmedKey) && !($0.displayName?.contains(trimmedKey) ?? false)
+                }
+                let countNote = models.isEmpty ? "no matching models" : "\(models.count) models"
                 return CredentialVerificationResult(
                     account: account,
                     state: .valid,
                     httpStatusCode: response.statusCode,
                     latencyMs: latency,
-                    message: "Connected and verified (\(latency) ms\(countNote)).",
+                    message: "Model list received (\(latency) ms, \(countNote)). Generation access was not tested.",
                     availableModels: models
                 )
             case 429:
                 return CredentialVerificationResult(
                     account: account,
-                    state: .valid,
+                    state: .rateLimited,
                     httpStatusCode: 429,
                     latencyMs: latency,
-                    message: "Key recognized, but currently rate-limited (HTTP 429)."
+                    message: "Rate limited (HTTP 429). Key not verified. Try again later."
                 )
             case 400, 401, 403:
-                let raw = String(data: response.body, encoding: .utf8) ?? ""
-                let safe = SecretRedactor.redact(String(raw.prefix(240)), secrets: [trimmedKey])
-                let detail = safe.isEmpty ? "HTTP \(response.statusCode)" : "HTTP \(response.statusCode)"
                 return CredentialVerificationResult(
                     account: account,
                     state: .invalid,
                     httpStatusCode: response.statusCode,
                     latencyMs: latency,
-                    message: "Authentication rejected (\(detail)). Check that the API key is complete and enabled."
+                    message: "Authentication rejected (HTTP \(response.statusCode)). Check that the API key is complete and enabled."
                 )
             default:
                 return CredentialVerificationResult(
@@ -166,7 +146,7 @@ public enum CredentialValidator {
                 )
             }
         } catch {
-            let safeMsg = SecretRedactor.redact(error.localizedDescription, secrets: [trimmedKey])
+            let safeMsg = error.localizedDescription
             return CredentialVerificationResult(
                 account: account,
                 state: .networkError,
@@ -178,11 +158,25 @@ public enum CredentialValidator {
     // MARK: - Model Discovery Parser
 
     public static func parseAvailableModels(from data: Data, account: CredentialAccount) -> [ProviderModelOption] {
-        guard !data.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return []
-        }
+        guard let list = modelList(from: data) else { return [] }
+        return parseAvailableModels(in: list, account: account)
+    }
 
+    /// Some gateways accept a valid request but expose no models for this account.
+    /// Keep explicit empty lists distinct from HTML sign-in pages and JSON error envelopes.
+    private static func modelList(from data: Data) -> [String: Any]? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              json["error"] == nil || json["error"] is NSNull else { return nil }
+        for (field, id) in [("models", "name"), ("data", "id")] {
+            guard let items = json[field] as? [[String: Any]] else { continue }
+            if items.isEmpty || items.contains(where: { !normalizeModelID($0[id] as? String ?? "").isEmpty }) {
+                return json
+            }
+        }
+        return nil
+    }
+
+    private static func parseAvailableModels(in json: [String: Any], account: CredentialAccount) -> [ProviderModelOption] {
         var rawOptions: [ProviderModelOption] = []
         var seen: Set<String> = []
 
@@ -301,5 +295,53 @@ public enum CredentialValidator {
         if lower.contains("imagen") || lower.contains("flux") || lower.contains("seedream") { return 2 }
         if lower.contains("dall-e") || lower.contains("wanx") || lower.contains("qwen-image") { return 3 }
         return 4
+    }
+}
+
+// A transport error may contain a URL, signed query, request body or response excerpt.
+// Preserve cancellation and the network error category without exporting its userInfo.
+extension HTTPTransport {
+    func sendWithoutErrorDetails(_ request: URLRequest) async throws -> HTTPResponseData {
+        do {
+            return try await send(request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError {
+            throw URLError(error.code)
+        } catch {
+            throw URLError(.unknown)
+        }
+    }
+
+    func sendProviderRequest(_ request: URLRequest) async throws -> HTTPResponseData {
+        let response = try await sendWithoutErrorDetails(request)
+        guard (200..<300).contains(response.statusCode) else {
+            // Never print a provider's arbitrary message. Translate only recognized categories.
+            let body = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any]
+            let error = body?["error"] as? [String: Any]
+            let reason = (error?["code"] as? String) ?? (error?["status"] as? String) ?? (error?["type"] as? String)
+            let hint: String
+            switch reason?.lowercased() {
+            case "content_policy_violation", "moderation_blocked", "safety":
+                hint = "Content policy blocked this request. Review the prompt and reference images."
+            case "insufficient_quota", "resource_exhausted":
+                hint = "Check the provider's quota and usage limits."
+            case "model_not_found":
+                hint = "Check the model ID and whether this account can use it."
+            default:
+                switch response.statusCode {
+                case 300..<400: hint = "Redirect refused. Configure the final service address."
+                case 400, 422: hint = "Check the model, API format and request parameters."
+                case 401, 403: hint = "Check the API key for this service and its model permissions."
+                case 404: hint = "Check the service address and model ID."
+                case 413: hint = "Reduce the size or number of reference images."
+                case 429: hint = "Check your quota or wait before retrying."
+                case 500..<600: hint = "Service error. Check the provider status before retrying."
+                default: hint = "Check the service address and model settings."
+                }
+            }
+            throw ProviderError.httpError(statusCode: response.statusCode, message: "Response details [REDACTED]", hint: hint)
+        }
+        return response
     }
 }

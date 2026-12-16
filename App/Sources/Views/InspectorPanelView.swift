@@ -337,7 +337,7 @@ struct InspectorPanelView: View {
 
     private func referenceRow(_ path: String, unlink: @escaping () -> Void) -> some View {
         HStack {
-            if let url = store.workspace?.resolveRelativePath(path), let image = NSImage(contentsOf: url) {
+            if let url = try? store.workspace?.resolveReferenceImageURL(path), let image = NSImage(contentsOf: url) {
                 Image(nsImage: image).resizable().scaledToFit().frame(width: 36, height: 32)
             }
             Text(URL(fileURLWithPath: path).lastPathComponent).lineLimit(1).truncationMode(.middle)

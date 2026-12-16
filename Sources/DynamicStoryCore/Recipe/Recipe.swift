@@ -288,6 +288,12 @@ public struct ReferenceAssetsConfig: Sendable, Hashable, Codable {
         self.anchorImage = anchorImage
         self.characterSheets = characterSheets
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        anchorImage = try container.decodeIfPresent(String.self, forKey: .anchorImage)
+        characterSheets = try container.decodeIfPresent([String].self, forKey: .characterSheets) ?? []
+    }
 }
 
 public enum GeminiAPIStyle: String, Sendable, Hashable, Codable, CaseIterable {
@@ -300,6 +306,8 @@ public struct ImageProviderConfig: Sendable, Hashable, Codable {
     public var model: String
     public var apiStyle: GeminiAPIStyle
     public var baseURL: String?
+
+    private enum CodingKeys: String, CodingKey { case kind, model, apiStyle }
 
     public init(
         kind: String = "gemini",
@@ -315,8 +323,10 @@ public struct ImageProviderConfig: Sendable, Hashable, Codable {
 }
 
 public struct StorytellerConfig: Sendable, Hashable, Codable {
-    public var baseURL: String
+    public var baseURL: String = ""
     public var model: String
+
+    private enum CodingKeys: String, CodingKey { case model }
 
     public init(
         baseURL: String = "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -327,7 +337,7 @@ public struct StorytellerConfig: Sendable, Hashable, Codable {
     }
 }
 
-/// Non-secret model preferences stored in `project.json`. API keys are NEVER stored here.
+/// Legacy v1 settings. Service configuration lives outside recipes.
 public struct ProviderSettings: Sendable, Hashable, Codable {
     public var imageProvider: ImageProviderConfig
     public var storyteller: StorytellerConfig?
@@ -338,6 +348,13 @@ public struct ProviderSettings: Sendable, Hashable, Codable {
     ) {
         self.imageProvider = imageProvider
         self.storyteller = storyteller
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        imageProvider = try container.decodeIfPresent(ImageProviderConfig.self, forKey: .imageProvider)
+            ?? ImageProviderConfig()
+        storyteller = try container.decodeIfPresent(StorytellerConfig.self, forKey: .storyteller)
     }
 }
 
@@ -350,6 +367,7 @@ public struct Recipe: Sendable, Hashable, Codable {
     public var canvas: CanvasConfig
     public var styleBible: StyleBible
     public var references: ReferenceAssetsConfig?
+    /// Legacy model preferences only. Base URLs are excluded from both v1 codecs.
     public var providers: ProviderSettings?
     public var keyframes: [KeyframeSpec]
 
@@ -361,7 +379,7 @@ public struct Recipe: Sendable, Hashable, Codable {
         canvas: CanvasConfig = CanvasConfig(),
         styleBible: StyleBible,
         references: ReferenceAssetsConfig? = nil,
-        providers: ProviderSettings? = ProviderSettings(),
+        providers: ProviderSettings? = nil,
         keyframes: [KeyframeSpec]
     ) {
         self.schemaVersion = schemaVersion
@@ -375,14 +393,11 @@ public struct Recipe: Sendable, Hashable, Codable {
         self.keyframes = keyframes
     }
 
-    /// Returns a clean community-shareable copy with local reference file paths stripped.
+    /// Only creative content belongs in a community copy.
     public func exportSanitized() -> Recipe {
         var copy = self
         copy.references = nil
-        if var prov = copy.providers {
-            prov.imageProvider.baseURL = nil
-            copy.providers = prov
-        }
+        copy.providers = nil
         return copy
     }
 

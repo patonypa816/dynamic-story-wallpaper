@@ -51,7 +51,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $store.showExportSheet) {
             ExportSheetView(store: store)
-                .frame(width: 560, height: 620)
+                .frame(width: 580, height: 556)
         }
         .alert(
             store.t("正在后台绘制壁纸", "AI Drawing in Progress"),
@@ -168,7 +168,7 @@ struct ContentView: View {
 
         ToolbarItem(placement: .primaryAction) {
             Button {
-                store.showExportSheet = true
+                store.presentExport()
             } label: {
                 Label(store.t("导出壁纸", "Export"), systemImage: "square.and.arrow.up")
             }
@@ -392,15 +392,21 @@ struct ContentView: View {
                         .controlSize(.small)
                         .disabled(store.isBusy || store.isGeneratingFrames)
                     } else {
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                            Text(store.t("全部 \(frames.count) 幕已就绪", "All \(frames.count) moments ready"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
+                        if store.canvas?.canDraw == false || store.qaReport?.passed == false {
+                            Button { store.presentExport() } label: {
+                                Label(store.t("查看待处理画面", "Review flagged frames"), systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            HStack(spacing: 6) {
+                                Image(systemName: "photo.stack").foregroundStyle(.secondary)
+                                Text(store.t("已添加 \(frames.count) 幕画面", "\(frames.count) scenes added"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
                         }
-                        .padding(.horizontal, 2)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -827,7 +833,7 @@ struct ContentView: View {
             ZStack {
                 Image(nsImage: baseImg)
                     .resizable()
-                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .scaledToFit()
 
                 // Live GPU-composited smoothstep lighting transition during real-time scrubbing & playback
                 if recipe.mode == .lighting,
@@ -836,7 +842,7 @@ struct ContentView: View {
                    weight > 0.001 {
                     Image(nsImage: nextImg)
                         .resizable()
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .scaledToFit()
                         .opacity(weight)
                 }
             }
@@ -922,152 +928,141 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 18) {
-                Spacer(minLength: 8)
+            GeometryReader { geo in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        HStack(spacing: 14) {
+                            Image(nsImage: NSApplication.shared.applicationIconImage)
+                                .resizable().frame(width: 80, height: 80).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(store.t("动态叙事壁纸", "Dynamic Story Wallpaper"))
+                                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                                Text(store.t("把一天的光影或故事，做成随时间变化的 Mac 桌面。",
+                                             "Turn a day of changing light or a short story into a Mac wallpaper."))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                store.selectedSettingsTab = .general
+                                openSettings()
+                            } label: {
+                                Label(store.t("设置", "Settings"), systemImage: "gearshape")
+                            }
+                            .studioSecondaryButton()
+                        }
 
-                VStack(spacing: 10) {
-                    Image(systemName: "sun.and.horizon.fill")
-                        .font(.system(size: 54))
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(.tint)
-                    Text(store.t("动态叙事壁纸", "Dynamic Story Wallpaper"))
-                        .font(.system(size: 32, weight: .bold, design: .rounded))
-                    Text(store.t(
-                        "轻松创作属于自己的 macOS 原生动态壁纸 · 零后台耗电 · 支持日出日落与 24 小时剧情",
-                        "Create native zero-battery-drain macOS dynamic wallpapers — from sunrise-to-sunset lighting to 24-hour story strips"
-                    ))
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 580)
-                }
-
-                Button { store.startCreation() } label: {
-                    Label(store.t("从一句话开始 AI 创作", "Create with AI from an idea"), systemImage: "sparkles")
-                        .padding(.horizontal, 14)
-                }
-                .studioPrimaryButton()
-                .controlSize(.large)
-                .disabled(!store.canStartCreation)
-
-                HStack(spacing: 16) {
-                    welcomeCard(
-                        title: store.t("光影渐变壁纸", "Smooth Lighting Wallpaper"),
-                        subtitle: store.t(
-                            "4~8 张关键光影图自动补出丝滑过渡，支持跟随本地日出日落变化，适合风景、窗景与自己的照片。",
-                            "4–8 lighting keyframes smoothly interpolated across the day or real local sunrise & sunset."
-                        ),
-                        icon: "sun.max.fill",
-                        tint: .orange
-                    ) {
-                        store.promptCreateNewProject(mode: .lighting, driver: .solar)
-                    }
-
-                    welcomeCard(
-                        title: store.t("24 小时连环画壁纸", "24-Hour Story Wallpaper"),
-                        subtitle: store.t(
-                            "按时间点准时切换不同剧情画面，杜绝角色重影，把小猫、书房或奇幻故事搬上桌面。",
-                            "Independent story panels that switch cleanly on schedule with zero character ghosting."
-                        ),
-                        icon: "book.pages.fill",
-                        tint: .indigo
-                    ) {
-                        store.promptCreateNewProject(mode: .comic, driver: .time)
-                    }
-
-                    welcomeCard(
-                        title: store.t("打开已有项目", "Open Existing Project"),
-                        subtitle: store.t(
-                            "打开任意壁纸项目文件夹（或直接拖入此窗口），实时预览微调并一键导出原生壁纸。",
-                            "Open any existing wallpaper folder (or drop it right here) to preview, refine, and export."
-                        ),
-                        icon: "folder.fill",
-                        tint: .blue
-                    ) {
-                        store.promptOpenProject()
-                    }
-                }
-                .frame(maxWidth: 880)
-
-                if !store.recentProjects.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(store.t("最近打开的项目", "Recent Projects"))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                ForEach(store.recentProjects) { item in
-                                    Button {
-                                        store.openProject(at: URL(fileURLWithPath: item.path))
-                                    } label: {
-                                        HStack(spacing: 10) {
-                                            if let thumb = store.recentProjectThumbnails[item.path] {
-                                                Image(nsImage: thumb)
-                                                    .resizable()
-                                                    .aspectRatio(16.0 / 9.0, contentMode: .fill)
-                                                    .frame(width: 64, height: 36)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                            } else {
-                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                    .fill(.quaternary)
-                                                    .frame(width: 64, height: 36)
-                                                    .overlay {
-                                                        Image(systemName: "photo")
-                                                            .font(.caption)
-                                                            .foregroundStyle(.secondary)
-                                                    }
-                                            }
-
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(item.title)
-                                                    .font(.subheadline.weight(.medium))
-                                                    .lineLimit(1)
-                                                Text("\(store.modeLabel(item.mode)) · \(store.driverLabel(item.driver))")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(1)
-                                            }
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 8)
-                                        .studioGlassSurface(cornerRadius: 12, interactive: true)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .contextMenu {
-                                        Button(store.t("在访达中显示", "Reveal in Finder")) {
-                                            store.revealInFinder(path: item.path)
-                                        }
-                                        Divider()
-                                        Button(role: .destructive) {
-                                            store.removeRecentProject(item)
-                                        } label: {
-                                            Label(store.t("从最近列表中移除", "Remove from Recent"), systemImage: "trash")
-                                        }
-                                    }
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(store.t("从示例开始", "Try an example")).font(.headline)
+                                Spacer()
+                                Text(store.t("无需密钥 · 点击在本机创建可编辑副本", "No API key needed · Click to create an editable local copy"))
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(alignment: .top, spacing: 18) {
+                                ForEach(ExampleProject.allCases) { example in
+                                    ExampleCard(example: example, language: store.appLanguage) { store.openExample(example) }
                                 }
                             }
-                            .padding(.horizontal, 2)
                         }
+                        HStack(spacing: 12) {
+                            Menu {
+                                Button(store.t("光影渐变 · 固定机位照片", "Lighting · Fixed viewpoint")) {
+                                    store.promptCreateNewProject(mode: .lighting, driver: .solar)
+                                }
+                                Button(store.t("连环画 · 分时切换画面", "Story · Separate scenes")) {
+                                    store.promptCreateNewProject(mode: .comic, driver: .time)
+                                }
+                            } label: {
+                                Label(store.t("用自己的图片新建", "Start with Your Images"), systemImage: "photo.on.rectangle")
+                            }
+                            .fixedSize()
+                            Button { store.startCreation() } label: {
+                                Label(store.t("AI 创作", "Create with AI"), systemImage: "sparkles")
+                            }
+                            .studioPrimaryButton()
+                            .disabled(!store.canStartCreation)
+                            Spacer()
+                            Button { store.promptOpenProject() } label: {
+                                Label(store.t("打开项目…", "Open Project…"), systemImage: "folder")
+                            }
+                            .studioSecondaryButton()
+                            .help(store.t("也可以拖入项目文件夹或 project.json", "You can also drop a project folder or project.json here."))
+                        }
+                        .controlSize(.large)
+
+                        if !store.recentProjects.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(store.t("最近打开的项目", "Recent Projects"))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 12) {
+                                        ForEach(store.recentProjects) { item in
+                                            Button {
+                                                store.openProject(at: URL(fileURLWithPath: item.path))
+                                            } label: {
+                                                HStack(spacing: 10) {
+                                                    if let thumb = store.recentProjectThumbnails[item.path] {
+                                                        Image(nsImage: thumb)
+                                                            .resizable()
+                                                            .aspectRatio(16.0 / 9.0, contentMode: .fill)
+                                                            .frame(width: 64, height: 36)
+                                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                                    } else {
+                                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                            .fill(.quaternary)
+                                                            .frame(width: 64, height: 36)
+                                                            .overlay {
+                                                                Image(systemName: "photo")
+                                                                    .font(.caption)
+                                                                    .foregroundStyle(.secondary)
+                                                            }
+                                                    }
+
+                                                    VStack(alignment: .leading, spacing: 2) {
+                                                        Text(item.title)
+                                                            .font(.subheadline.weight(.medium))
+                                                            .lineLimit(1)
+                                                        Text("\(store.modeLabel(item.mode)) · \(store.driverLabel(item.driver))")
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.secondary)
+                                                            .lineLimit(1)
+                                                    }
+                                                }
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 8)
+                                                .studioGlassSurface(cornerRadius: 12, interactive: true)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .contextMenu {
+                                                Button(store.t("在访达中显示", "Reveal in Finder")) {
+                                                    store.revealInFinder(path: item.path)
+                                                }
+                                                Divider()
+                                                Button(role: .destructive) {
+                                                    store.removeRecentProject(item)
+                                                } label: {
+                                                    Label(store.t("从最近列表中移除", "Remove from Recent"), systemImage: "trash")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(.horizontal, 2)
+                                }
+                            }
+                            .frame(maxWidth: 880)
+                        }
+
                     }
                     .frame(maxWidth: 880)
+                    .padding(.horizontal, 36).padding(.vertical, 26)
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
                 }
-
-                Button {
-                    store.selectedSettingsTab = .image
-                    openSettings()
-                } label: {
-                    Label(store.t("偏好设置与 API 密钥（仅存本机钥匙串）", "Settings & API Keys (Local Keychain)"), systemImage: "gearshape")
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                }
-                .studioSecondaryButton()
-                .controlSize(.large)
-
-                Spacer(minLength: 12)
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .padding(28)
         }
         .overlay {
             if isWelcomeDropTargeted {
@@ -1190,35 +1185,6 @@ struct ContentView: View {
             .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
             .padding(.bottom, store.workspace == nil ? 18 : 86)
         }
-    }
-
-    private func welcomeCard(
-        title: String,
-        subtitle: String,
-        icon: String,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 12) {
-                Image(systemName: icon)
-                    .font(.title2)
-                    .foregroundStyle(tint)
-                    .frame(width: 40, height: 40)
-                    .background(tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                Text(title)
-                    .font(.headline)
-                Text(subtitle)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, minHeight: 148, maxHeight: 168, alignment: .topLeading)
-            .padding(18)
-            .studioGlassSurface(cornerRadius: 20, interactive: true)
-        }
-        .buttonStyle(.plain)
     }
 
     private func statusColor(_ status: QAStatus?, hasImage: Bool) -> Color {

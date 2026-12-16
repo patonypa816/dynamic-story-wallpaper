@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum ReferenceRole: String, Sendable, Hashable, Codable {
@@ -37,6 +38,8 @@ public enum WorkspaceError: Error, LocalizedError, Sendable {
     case recipeNotFound(URL)
     case frameNotFound(String)
     case invalidFrameID(String)
+    case duplicateFrameFiles(String)
+    case protectedArtwork
     case sourceFileNotFound(URL)
     case pathEscapesWorkspace(String)
 
@@ -50,10 +53,14 @@ public enum WorkspaceError: Error, LocalizedError, Sendable {
             return "Frame image for '\(id)' was not found in frames/."
         case .invalidFrameID(let id):
             return "Invalid frame identifier '\(id)'."
+        case .duplicateFrameFiles(let id):
+            return "Multiple images exist for '\(id)'. Keep one active file for this frame."
+        case .protectedArtwork:
+            return "Choose a separate export file outside frames/, references/ and history/. Keep project inputs unchanged."
         case .sourceFileNotFound(let url):
             return "Source file not found at \(url.path)."
-        case .pathEscapesWorkspace(let path):
-            return "Relative path '\(path)' escapes the project workspace."
+        case .pathEscapesWorkspace:
+            return "Use a regular project file, without symbolic links or parent-directory paths."
         }
     }
 }
@@ -112,7 +119,9 @@ public struct ProjectWorkspace: Sendable, Hashable {
 
     public func ensureDirectoriesExist() throws {
         let fm = FileManager.default
-        for dir in [rootURL, referencesDirectory, framesDirectory, historyDirectory, previewsDirectory, outputDirectory] {
+        try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        for dir in [referencesDirectory, framesDirectory, historyDirectory, previewsDirectory, outputDirectory] {
+            try rejectSymbolicLink(dir)
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }
@@ -121,6 +130,11 @@ public struct ProjectWorkspace: Sendable, Hashable {
         guard FileManager.default.fileExists(atPath: recipeURL.path) else {
             throw WorkspaceError.recipeNotFound(recipeURL)
         }
+        try rejectSymbolicLink(recipeURL)
+        let meta = try recipeURL.resourceValues(forKeys: [.isRegularFileKey, .linkCountKey])
+        guard meta.isRegularFile == true, meta.linkCount == 1 else {
+            throw WorkspaceError.pathEscapesWorkspace("project.json")
+        }
         let data = try Data(contentsOf: recipeURL)
         let decoder = JSONDecoder()
         return try decoder.decode(Recipe.self, from: data)
@@ -128,6 +142,7 @@ public struct ProjectWorkspace: Sendable, Hashable {
 
     public func saveRecipe(_ recipe: Recipe) throws {
         try ensureDirectoriesExist()
+        try rejectSymbolicLink(recipeURL)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try encoder.encode(recipe)
@@ -135,19 +150,113 @@ public struct ProjectWorkspace: Sendable, Hashable {
         try data.write(to: recipeURL, options: .atomic)
     }
 
-    public func resolveRelativePath(_ relativePath: String) -> URL {
-        rootURL.appendingPathComponent(relativePath).standardizedFileURL
+    /// Previews and wallpapers are replaceable. An output must never become a live input by accident.
+    public func checkArtworkOutput(_ url: URL, recipe: Recipe) throws {
+        try rejectSymbolicLink(url)
+        if FileManager.default.fileExists(atPath: url.path) {
+            let info = try url.resourceValues(forKeys: [.isRegularFileKey, .linkCountKey])
+            guard info.isRegularFile == true, info.linkCount == 1 else { throw WorkspaceError.protectedArtwork }
+        }
+        func canonicalPath(_ file: URL) -> String {
+            file.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+        }
+        let destination = canonicalPath(url)
+        for dir in [framesDirectory, referencesDirectory, historyDirectory] {
+            let folder = canonicalPath(dir)
+            if destination == folder || destination.hasPrefix(folder + "/") { throw WorkspaceError.protectedArtwork }
+        }
+        // v1 allows references elsewhere in the project, even in previews/ or output/.
+        let inputs = (recipe.references?.characterSheets ?? []) + [recipe.references?.anchorImage].compactMap { $0 }
+        for path in inputs where Self.isRelativeImagePath(path) {
+            if canonicalPath(rootURL.appendingPathComponent(path)) == destination { throw WorkspaceError.protectedArtwork }
+        }
+    }
+
+    /// Share cached diagnostic badges between the CLI and app. Packing always runs its own checks.
+    public func saveQAReport(_ report: QAReport) throws {
+        try ensureDirectoriesExist()
+        let destination = previewsDirectory.appendingPathComponent("qa-report.json")
+        try rejectSymbolicLink(destination)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(report).write(to: destination, options: .atomic)
+    }
+
+    public func recentQAReport(for recipe: Recipe) -> QAReport? {
+        let url = previewsDirectory.appendingPathComponent("qa-report.json")
+        do {
+            try rejectSymbolicLink(previewsDirectory)
+            try rejectSymbolicLink(url)
+            let meta = try url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey, .linkCountKey, .fileSizeKey])
+            guard let date = meta.contentModificationDate, meta.isRegularFile == true, meta.linkCount == 1,
+                  let size = meta.fileSize, size <= 4_194_304 else { return nil }
+            let report = try JSONDecoder().decode(QAReport.self, from: Data(contentsOf: url))
+            guard report.mode == recipe.mode, report.anchorFrameID == resolveAnchorFrameID(for: recipe),
+                  report.frames.map(\.frameID) == recipe.keyframes.map(\.id) else { return nil }
+            for frame in report.frames {
+                if let file = try checkedFrameURL(for: frame.frameID) {
+                    let values = try file.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                    guard let modified = values.contentModificationDate, modified <= date,
+                          (values.creationDate ?? modified) <= date, frame.status != .missing else { return nil }
+                } else if frame.status != .missing { return nil }
+            }
+            return report
+        } catch { return nil }
+    }
+
+    /// A missing local image is optional. Unsafe input must fail validation before generation.
+    public func resolveReferenceImageURL(_ relativePath: String) throws -> URL? {
+        guard let file = try openWorkspaceImage(relativePath) else { return nil }
+        try file.close()
+        return rootURL.appendingPathComponent(relativePath, isDirectory: false)
+    }
+
+    /// Reopen relative to the workspace at upload time. A symlink swap after review must
+    /// not turn a previously approved file URL into permission to read an external file.
+    public func referenceImageInput(at url: URL, label: String) throws -> ReferenceImageInput {
+        let root = rootURL.pathComponents
+        guard url.isFileURL, url.pathComponents.starts(with: root) else {
+            throw WorkspaceError.pathEscapesWorkspace(label)
+        }
+        let path = url.pathComponents.dropFirst(root.count).joined(separator: "/")
+        guard let file = try openWorkspaceImage(path) else { throw WorkspaceError.sourceFileNotFound(url) }
+        defer { try? file.close() }
+        let data = try file.readToEnd() ?? Data()
+        return ReferenceImageInput.fromData(data, url: url, label: label)
+    }
+
+    static func isRelativeImagePath(_ path: String) -> Bool {
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        return !path.contains("\\") && !path.contains(":") && !path.contains("\0")
+            && !path.hasPrefix("~") && !components.contains { $0.isEmpty || $0 == "." || $0 == ".." }
+            && supportedImageExtensions.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    private func openWorkspaceImage(_ path: String) throws -> FileHandle? {
+        guard Self.isRelativeImagePath(path) else { throw WorkspaceError.pathEscapesWorkspace(path) }
+        let root = Darwin.open(rootURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard root >= 0 else { throw WorkspaceError.recipeNotFound(recipeURL) }
+        defer { Darwin.close(root) }
+        let fd = openat(root, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+        if fd < 0, errno == ENOENT { return nil }
+        guard fd >= 0 else { throw WorkspaceError.pathEscapesWorkspace(path) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+            Darwin.close(fd)
+            throw WorkspaceError.pathEscapesWorkspace(path)
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     /// Resolves `frames/<frameID>.<ext>` across supported image extensions (BYO-Images friendly).
     public func resolveFrameURL(for frameID: String) -> URL? {
-        guard (try? validateSafeID(frameID)) != nil else { return nil }
-        let fm = FileManager.default
+        try? checkedFrameURL(for: frameID)
+    }
+
+    func checkedFrameURL(for frameID: String) throws -> URL? {
+        try validateSafeID(frameID)
         for ext in Self.supportedImageExtensions {
-            let candidate = framesDirectory.appendingPathComponent("\(frameID).\(ext)")
-            if fm.fileExists(atPath: candidate.path) {
-                return candidate
-            }
+            if let url = try resolveReferenceImageURL("frames/\(frameID).\(ext)") { return url }
         }
         return nil
     }
@@ -163,29 +272,52 @@ public struct ProjectWorkspace: Sendable, Hashable {
         try ensureDirectoriesExist()
 
         let ext = fileExtension.lowercased()
-        if Self.supportedImageExtensions.contains(ext) {
-            try rememberAnchorWhenSaving(frameID: frameID)
-        }
-
+        guard Self.supportedImageExtensions.contains(ext) else { throw WorkspaceError.pathEscapesWorkspace(ext) }
         let fm = FileManager.default
-        var archivedURL: URL?
+        let existingURL = try checkedFrameURL(for: frameID)
+        let targetURL = framesDirectory.appendingPathComponent("\(frameID).\(ext)")
+        let changingExtension = existingURL.map { $0.pathExtension.lowercased() != ext } ?? false
+        if changingExtension {
+            try rejectSymbolicLink(targetURL)
+            guard !fm.fileExists(atPath: targetURL.path) else { throw WorkspaceError.duplicateFrameFiles(frameID) }
+        }
+        try rememberAnchorWhenSaving(frameID: frameID)
 
-        if let existingURL = resolveFrameURL(for: frameID) {
-            archivedURL = try archiveExistingFrame(at: existingURL, frameID: frameID)
-            if existingURL.pathExtension.lowercased() != ext {
-                try? fm.removeItem(at: existingURL)
+        var archivedURL: URL?
+        if let existingURL {
+            let archive = try historyURL(for: frameID, fileExtension: existingURL.pathExtension)
+            try fm.copyItem(at: existingURL, to: archive)
+            archivedURL = archive
+        }
+        try data.write(to: targetURL, options: .atomic)
+        if changingExtension, let existingURL {
+            // The new file is durable before we retire the previous extension. If removal
+            // fails, roll back this write and keep the pre-existing working file.
+            do {
+                try fm.removeItem(at: existingURL)
+            } catch {
+                try fm.removeItem(at: targetURL)
+                throw error
             }
         }
-
-        let targetURL = framesDirectory.appendingPathComponent("\(frameID).\(ext)")
-        try data.write(to: targetURL, options: .atomic)
         return FrameSaveResult(frameID: frameID, frameURL: targetURL, archivedPreviousURL: archivedURL)
+    }
+
+    /// Keep an unmodified generated candidate without changing the live frame or anchor.
+    @discardableResult
+    func saveCandidate(_ data: Data, for frameID: String, fileExtension: String) throws -> URL {
+        try ensureDirectoriesExist()
+        let url = try historyURL(for: frameID, fileExtension: fileExtension, candidate: true)
+        try data.write(to: url, options: .atomic)
+        return url
     }
 
     public func listHistory(for frameID: String) throws -> [HistoryVersion] {
         try validateSafeID(frameID)
         let dir = historyDirectory.appendingPathComponent(frameID, isDirectory: true)
         let fm = FileManager.default
+        try rejectSymbolicLink(historyDirectory)
+        try rejectSymbolicLink(dir)
         guard fm.fileExists(atPath: dir.path) else {
             return []
         }
@@ -195,7 +327,7 @@ public struct ProjectWorkspace: Sendable, Hashable {
             options: [.skipsHiddenFiles]
         )
         let versions: [HistoryVersion] = urls.compactMap { url in
-            guard Self.supportedImageExtensions.contains(url.pathExtension.lowercased()) else {
+            guard (try? resolveReferenceImageURL("history/\(frameID)/\(url.lastPathComponent)")) != nil else {
                 return nil
             }
             let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
@@ -210,11 +342,34 @@ public struct ProjectWorkspace: Sendable, Hashable {
         }
     }
 
+    /// A destructive action is always restricted to a regular image in this project's history.
+    public func deleteHistory(_ version: HistoryVersion) throws {
+        try validateSafeID(version.frameID)
+        let path = "history/\(version.frameID)/\(version.filename)"
+        guard !version.filename.contains("/"), let url = try resolveReferenceImageURL(path),
+              url.standardizedFileURL == version.url.standardizedFileURL else {
+            throw WorkspaceError.pathEscapesWorkspace(path)
+        }
+        // Never recursively remove a directory, even if a file was swapped after validation.
+        let root = Darwin.open(rootURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard root >= 0 else { throw WorkspaceError.pathEscapesWorkspace(path) }
+        defer { Darwin.close(root) }
+        let dir = openat(root, "history/\(version.frameID)", O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard dir >= 0 else { throw WorkspaceError.pathEscapesWorkspace(path) }
+        defer { Darwin.close(dir) }
+        guard unlinkat(dir, version.filename, 0) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+
     /// Restores a previously archived version into `frames/<frameID>`, archiving the current live frame first.
     @discardableResult
     public func restoreHistory(_ version: HistoryVersion, for frameID: String) throws -> FrameSaveResult {
-        let data = try Data(contentsOf: version.url)
-        let ext = version.url.pathExtension.isEmpty ? "png" : version.url.pathExtension
+        try validateSafeID(frameID)
+        guard frameID == version.frameID, !version.filename.contains("/"),
+              let url = try resolveReferenceImageURL("history/\(frameID)/\(version.filename)") else {
+            throw WorkspaceError.frameNotFound(frameID)
+        }
+        let data = try referenceImageInput(at: url, label: "history").data
+        let ext = url.pathExtension
         return try saveFrameImage(data, for: frameID, fileExtension: ext)
     }
 
@@ -242,11 +397,12 @@ public struct ProjectWorkspace: Sendable, Hashable {
             filename = "\(safeBase).\(ext)"
         }
 
-        let destination = referencesDirectory.appendingPathComponent(filename)
-        if fm.fileExists(atPath: destination.path) {
-            try fm.removeItem(at: destination)
+        guard !filename.contains("/"), Self.isRelativeImagePath(filename) else {
+            throw WorkspaceError.pathEscapesWorkspace(filename)
         }
-        try fm.copyItem(at: sourceURL, to: destination)
+        let destination = referencesDirectory.appendingPathComponent(filename)
+        try rejectSymbolicLink(destination)
+        try Data(contentsOf: sourceURL).write(to: destination, options: .atomic)
         return "references/\(filename)"
     }
 
@@ -263,8 +419,7 @@ public struct ProjectWorkspace: Sendable, Hashable {
 
     func resolveExplicitAnchorImageURL(for recipe: Recipe) -> URL? {
         guard let path = recipe.references?.anchorImage, !path.isEmpty else { return nil }
-        let url = resolveRelativePath(path)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        return try? resolveReferenceImageURL(path)
     }
 
     private func legacyAnchorFrameID(for recipe: Recipe) -> String? {
@@ -291,6 +446,12 @@ public struct ProjectWorkspace: Sendable, Hashable {
     }
 
     // MARK: - Private Helpers
+
+    private func rejectSymbolicLink(_ url: URL) throws {
+        if (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil {
+            throw WorkspaceError.pathEscapesWorkspace(url.lastPathComponent)
+        }
+    }
 
     private func storedAnchorFrameID(for recipe: Recipe) -> String? {
         guard anchorFrameSelectionIsInWorkspace,
@@ -320,7 +481,7 @@ public struct ProjectWorkspace: Sendable, Hashable {
     }
 
     private func validateSafeID(_ frameID: String) throws {
-        guard !frameID.isEmpty,
+        guard !frameID.isEmpty, frameID != ".", !frameID.contains("\0"),
               !frameID.contains("/"),
               !frameID.contains("\\"),
               !frameID.contains("..") else {
@@ -328,21 +489,18 @@ public struct ProjectWorkspace: Sendable, Hashable {
         }
     }
 
-    private func archiveExistingFrame(at existingURL: URL, frameID: String) throws -> URL {
-        let fm = FileManager.default
-        let frameHistoryDir = historyDirectory.appendingPathComponent(frameID, isDirectory: true)
-        try fm.createDirectory(at: frameHistoryDir, withIntermediateDirectories: true)
-
-        let existingCount = (try? fm.contentsOfDirectory(atPath: frameHistoryDir.path).count) ?? 0
-        let versionNumber = existingCount + 1
+    private func historyURL(for frameID: String, fileExtension: String, candidate: Bool = false) throws -> URL {
+        try validateSafeID(frameID)
+        let ext = fileExtension.lowercased()
+        guard Self.supportedImageExtensions.contains(ext) else { throw WorkspaceError.pathEscapesWorkspace(ext) }
+        let dir = historyDirectory.appendingPathComponent(frameID, isDirectory: true)
+        try rejectSymbolicLink(dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let stamp = formatter.string(from: Date())
-        let ext = existingURL.pathExtension.isEmpty ? "png" : existingURL.pathExtension.lowercased()
-
-        let archiveURL = frameHistoryDir.appendingPathComponent("\(stamp)_v\(versionNumber).\(ext)")
-        try fm.copyItem(at: existingURL, to: archiveURL)
-        return archiveURL
+        let kind = candidate ? "candidate" : "v"
+        return dir.appendingPathComponent("\(stamp)_\(kind)-\(UUID().uuidString).\(ext)")
     }
 }

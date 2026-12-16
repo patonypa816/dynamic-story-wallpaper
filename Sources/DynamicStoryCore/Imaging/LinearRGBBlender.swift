@@ -246,6 +246,9 @@ public enum TimelinePlanner {
             throw WorkspaceError.frameNotFound("empty")
         }
 
+        guard Set(sortedKeyframes.map { $0.id.lowercased() }).count == sortedKeyframes.count else {
+            throw HEICError.invalidRecipe(RecipeValidator.validate(recipe).issues)
+        }
         switch recipe.mode {
         case .comic:
             return buildComicPlan(recipe: recipe, sortedKeyframes: sortedKeyframes)

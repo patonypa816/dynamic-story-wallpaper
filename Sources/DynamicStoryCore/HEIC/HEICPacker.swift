@@ -99,7 +99,9 @@ public enum HEICError: Error, LocalizedError, Sendable {
             let summary = issues.filter { $0.severity == .error }.map(\.message).joined(separator: "; ")
             return "Recipe validation failed: \(summary)"
         case .qaFailed(let report):
-            return "QA check failed (\(report.rejectedCount) rejected, \(report.missingCount) missing, \(report.needsAutoAlignCount) need auto-align)."
+            let problems = report.frames.filter { [.rejected, .missing, .needsAutoAlign].contains($0.status) }
+                .map { "\($0.frameID) · \($0.message)" }.joined(separator: " ")
+            return "QA check failed (\(report.rejectedCount) rejected, \(report.missingCount) missing, \(report.needsAutoAlignCount) need auto-align). \(problems)"
         case .destinationCreationFailed(let url):
             return "Failed to create HEIC destination at \(url.path)."
         case .metadataCreationFailed(let detail):
@@ -206,6 +208,7 @@ public enum HEICPacker {
         guard destinationURL.pathExtension.lowercased() == "heic" else {
             throw HEICError.verificationFailed("The destination must have a .heic extension.")
         }
+        try workspace.checkArtworkOutput(destinationURL, recipe: recipe)
         // Interpolation is safe only after alignment has passed, including CLI exports.
         if recipe.mode == .lighting || !skipQA {
             let qaReport = try AlignmentQAEngine.evaluate(workspace: workspace, autoAlign: autoAlign)
@@ -239,6 +242,12 @@ public enum HEICPacker {
 
         guard let source = cgImages[plan.frames[0].fromFrameID] else {
             throw WorkspaceError.frameNotFound(plan.frames[0].fromFrameID)
+        }
+        // Even a comic export with --skip-qa must never mix image sizes.
+        for (id, image) in cgImages where image.width != source.width || image.height != source.height {
+            throw HEICError.verificationFailed(
+                "Frame \(id) is \(image.width) × \(image.height). Expected \(source.width) × \(source.height)."
+            )
         }
         // Stage on the same volume, so the final rename is atomic even when replacing a file.
         let stagingURL = destinationURL.deletingLastPathComponent()

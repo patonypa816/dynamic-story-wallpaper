@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct HTTPResponseData: Sendable {
@@ -29,7 +30,10 @@ public struct URLSessionHTTPTransport: HTTPTransport {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeoutInterval
         config.timeoutIntervalForResource = timeoutInterval
-        let session = URLSession(configuration: config)
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        let session = URLSession(configuration: config, delegate: RejectHTTPRedirects(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         let (data, response) = try await session.data(for: req)
@@ -41,6 +45,19 @@ public struct URLSessionHTTPTransport: HTTPTransport {
             headers[String(describing: k)] = String(describing: v)
         }
         return HTTPResponseData(statusCode: http.statusCode, body: data, headers: headers)
+    }
+}
+
+private final class RejectHTTPRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        // The reviewed endpoint is the only recipient of credentials and local image data.
+        completionHandler(nil)
     }
 }
 
@@ -56,12 +73,17 @@ public struct ReferenceImageInput: Sendable {
     }
 
     public static func fromFile(url: URL, label: String) throws -> ReferenceImageInput {
-        let data = try Data(contentsOf: url)
+        try fromData(Data(contentsOf: url), url: url, label: label)
+    }
+
+    static func fromData(_ data: Data, url: URL, label: String) -> ReferenceImageInput {
         let ext = url.pathExtension.lowercased()
         let mime: String
         switch ext {
         case "jpg", "jpeg": mime = "image/jpeg"
         case "webp": mime = "image/webp"
+        case "heic": mime = "image/heic"
+        case "heif": mime = "image/heif"
         default: mime = "image/png"
         }
         return ReferenceImageInput(data: data, mimeType: mime, label: label)
@@ -91,9 +113,16 @@ public struct FrameEditRequest: Sendable {
     public let prompt: String
     public let aspectRatio: String
     public let imageSize: ImageSizePreset
-    public let anchorImage: ReferenceImageInput
+    /// The primary image is the anchor for a new panel and the existing panel for a revision.
+    public let primaryImage: ReferenceImageInput
+    public var anchorImage: ReferenceImageInput { primaryImage }
+    public let continuityAnchor: ReferenceImageInput?
     public let previousImage: ReferenceImageInput?
     public let characterReferences: [ReferenceImageInput]
+
+    public var referenceImages: [ReferenceImageInput] {
+        [primaryImage] + [continuityAnchor, previousImage].compactMap { $0 } + characterReferences
+    }
 
     public init(
         prompt: String,
@@ -103,10 +132,24 @@ public struct FrameEditRequest: Sendable {
         previousImage: ReferenceImageInput? = nil,
         characterReferences: [ReferenceImageInput] = []
     ) {
+        self.init(prompt: prompt, aspectRatio: aspectRatio, imageSize: imageSize, primaryImage: anchorImage,
+                  continuityAnchor: nil, previousImage: previousImage, characterReferences: characterReferences)
+    }
+
+    public init(
+        prompt: String,
+        aspectRatio: String,
+        imageSize: ImageSizePreset,
+        primaryImage: ReferenceImageInput,
+        continuityAnchor: ReferenceImageInput?,
+        previousImage: ReferenceImageInput?,
+        characterReferences: [ReferenceImageInput]
+    ) {
         self.prompt = prompt
         self.aspectRatio = aspectRatio
         self.imageSize = imageSize
-        self.anchorImage = anchorImage
+        self.primaryImage = primaryImage
+        self.continuityAnchor = continuityAnchor
         self.previousImage = previousImage
         self.characterReferences = characterReferences
     }
@@ -127,6 +170,7 @@ public struct GeneratedImage: Sendable {
         switch mimeType.lowercased() {
         case "image/jpeg", "image/jpg": return "jpg"
         case "image/webp": return "webp"
+        case "image/heic": return "heic"
         default: return "png"
         }
     }
@@ -271,6 +315,37 @@ public enum PromptComposer {
 
         return sections.joined(separator: "\n")
     }
+
+    static func composeRevision(
+        recipe: Recipe,
+        keyframe: KeyframeSpec,
+        instruction: String?,
+        additionalImages: [ReferenceImageInput]
+    ) -> String {
+        var sections = [
+            "Edit image 1, the existing frame for this storyboard panel. Preserve its framing, camera position, crop, composition, aspect ratio and untouched details.",
+        ]
+        if !additionalImages.isEmpty {
+            let roles = additionalImages.enumerated().map { index, image in
+                let role: String
+                switch image.label {
+                case "anchor": role = "project anchor"
+                case "previous_frame": role = "preceding panel"
+                default: role = "character reference"
+                }
+                return "image \(index + 2): \(role)"
+            }.joined(separator: ", ")
+            sections.append("Use these images only to maintain continuity (\(roles)). Keep image 1 as the composition reference.")
+        }
+        if recipe.mode == .lighting {
+            sections.append("Keep static objects in their exact pixel positions. Refine lighting, color temperature, sky, shadows and ambient illumination.")
+        }
+        sections.append("Storyboard for this panel:\n" + compose(recipe: recipe, keyframe: keyframe, isAnchor: true))
+        if let note = instruction?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            sections.append("Revision for this frame only: \(note)")
+        }
+        return sections.joined(separator: "\n")
+    }
 }
 
 public struct GeneratedFrameRecord: Sendable, Hashable, Codable {
@@ -298,7 +373,9 @@ public enum GenerationOrchestrator {
         imageSizeOverride: ImageSizePreset? = nil,
         approvedFrameIDs: [String]? = nil,
         approvedRecipe: Recipe? = nil,
+        approvedImageInputs: GenerationInputReview? = nil,
         redrawInstruction: String? = nil,
+        canvasPolicy: GenerationCanvasPolicy = .strict,
         onProgress: (@Sendable (Int, Int, String) -> Void)? = nil,
         onFrameCompleted: (@Sendable (GeneratedFrameRecord) -> Void)? = nil
     ) async throws -> [GeneratedFrameRecord] {
@@ -311,42 +388,54 @@ public enum GenerationOrchestrator {
             throw HEICError.invalidRecipe(validation.issues)
         }
 
-        let explicitAnchorURL = workspace.resolveExplicitAnchorImageURL(for: recipe)
+        let explicitAnchorURL = try explicitAnchorURL(workspace: workspace, recipe: recipe)
         var anchorFrameID = workspace.resolveAnchorFrameID(for: recipe)
         var anchorURL = explicitAnchorURL ?? anchorFrameID.flatMap { workspace.resolveFrameURL(for: $0) }
-
         let fillsMissingFrames = targetFrameID == nil && skipExisting
-        let plannedFrames: [KeyframeSpec]
-        if let targetFrameID {
-            guard let match = recipe.keyframes.first(where: { $0.id == targetFrameID }) else {
-                throw WorkspaceError.frameNotFound(targetFrameID)
-            }
-            plannedFrames = [match]
-        } else if anchorOnly {
-            guard let frame = recipe.keyframes.first(where: { $0.id == anchorFrameID }) ?? recipe.keyframes.first else {
-                throw WorkspaceError.frameNotFound("empty")
-            }
-            plannedFrames = [frame]
-        } else if !skipExisting, explicitAnchorURL == nil,
-                  let anchorFrame = recipe.keyframes.first(where: { $0.id == anchorFrameID }) {
-            // Rebuild the selected anchor first so every dependent edit sees its new version.
-            plannedFrames = [anchorFrame] + recipe.keyframes.filter { $0.id != anchorFrame.id }
-        } else {
-            plannedFrames = recipe.keyframes
-        }
-        let targetFrames = fillsMissingFrames
-            ? plannedFrames.filter { workspace.resolveFrameURL(for: $0.id) == nil }
-            : plannedFrames
+        let targetFrames = try plannedFrames(
+            workspace: workspace, recipe: recipe, targetFrameID: targetFrameID, anchorOnly: anchorOnly,
+            skipExisting: skipExisting, anchorID: anchorFrameID, explicitAnchor: explicitAnchorURL
+        )
+        let revisionURL = try targetFrameID.flatMap { try workspace.checkedFrameURL(for: $0) }
         if let approvedFrameIDs, targetFrames.map(\.id) != approvedFrameIDs {
             throw ProviderError.invalidResponse("The set of frames changed. Review the generation plan again.")
         }
         guard !targetFrames.isEmpty else { return [] }
 
+        let canvas = FrameCanvas(workspace: workspace, recipe: recipe)
+        try canvas.checkForDrawing()
+        var outputSize = canvas.size
+
+        if let approvedImageInputs, approvedImageInputs != (try reviewImageInputs(
+            workspace: workspace, recipe: recipe, targetFrameID: targetFrameID, frameIDs: targetFrames.map(\.id)
+        )) {
+            throw generationInputsChanged()
+        }
+
+        var generatedFingerprints: [URL: SHA256.Digest] = [:]
+        func readImage(at url: URL, label: String) throws -> ReferenceImageInput {
+            let image = try workspace.referenceImageInput(at: url, label: label).checkedForUpload()
+            if let approvedImageInputs {
+                if let generated = generatedFingerprints[url] {
+                    guard generated == GenerationInputReview.fingerprint(image.data) else {
+                        throw generationInputsChanged()
+                    }
+                } else if !approvedImageInputs.contains(image.data, at: url) {
+                    throw generationInputsChanged()
+                }
+            }
+            return image
+        }
+        func previousImage(for id: String, excluding urls: [URL?]) throws -> ReferenceImageInput? {
+            guard let previousID = previousFrameID(in: recipe, for: id),
+                  let previousURL = try workspace.checkedFrameURL(for: previousID),
+                  !urls.contains(previousURL) else { return nil }
+            return try readImage(at: previousURL, label: "previous_frame")
+        }
+
         let imageSize = imageSizeOverride ?? recipe.canvas.imageSize ?? .k2
-        let characterRefs: [ReferenceImageInput] = try (recipe.references?.characterSheets ?? []).compactMap { rel in
-            let url = workspace.resolveRelativePath(rel)
-            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-            return try ReferenceImageInput.fromFile(url: url, label: "character_reference")
+        let characterRefs = try characterReferenceURLs(workspace: workspace, recipe: recipe).map {
+            try readImage(at: $0, label: "character_reference")
         }
 
         var records: [GeneratedFrameRecord] = []
@@ -354,39 +443,54 @@ public enum GenerationOrchestrator {
 
         for (stepIdx, kf) in targetFrames.enumerated() {
             try Task.checkCancellation()
-            if fillsMissingFrames, workspace.resolveFrameURL(for: kf.id) != nil { continue }
+            if fillsMissingFrames, try workspace.checkedFrameURL(for: kf.id) != nil { continue }
             if anchorURL == nil, let existingFrameID = workspace.resolveAnchorFrameID(for: recipe) {
                 anchorFrameID = existingFrameID
                 anchorURL = workspace.resolveFrameURL(for: existingFrameID)
             }
             onProgress?(stepIdx + 1, targetFrames.count, kf.id)
+            if targetFrameID != nil, try workspace.checkedFrameURL(for: kf.id) != revisionURL {
+                throw generationInputsChanged()
+            }
 
             let generated: GeneratedImage
             let operationMode: String
             let redrawsAnchor = explicitAnchorURL == nil && anchorFrameID == kf.id
+            var revisionInput: ReferenceImageInput?
 
-            var prompt = PromptComposer.compose(recipe: recipe, keyframe: kf, isAnchor: anchorURL == nil || redrawsAnchor)
-            if targetFrameID == kf.id, let note = redrawInstruction?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !note.isEmpty {
-                prompt += "\nRevision for this frame only: \(note)"
-            }
-
-            if let anchorURL, !redrawsAnchor {
-                let anchorInput = try cachedAnchor ?? ReferenceImageInput.fromFile(url: anchorURL, label: "anchor")
-                cachedAnchor = anchorInput
-
-                var prevInput: ReferenceImageInput?
-                if kf.reference == .anchorAndPrevious,
-                   let kfPos = recipe.keyframes.firstIndex(where: { $0.id == kf.id }),
-                   kfPos > 0 {
-                    let prevID = recipe.keyframes[kfPos - 1].id
-                    if let prevURL = workspace.resolveFrameURL(for: prevID), prevURL != anchorURL {
-                        prevInput = try ReferenceImageInput.fromFile(url: prevURL, label: "previous_frame")
-                    }
+            if let revisionURL {
+                let primary = try readImage(at: revisionURL, label: "existing_frame")
+                revisionInput = primary
+                // Different paths can contain the same image. Send it once, in role priority order.
+                var seen = Set([primary.data])
+                func unique(_ image: ReferenceImageInput?) -> ReferenceImageInput? {
+                    guard let image, seen.insert(image.data).inserted else { return nil }
+                    return image
                 }
+                let continuityAnchor = try anchorURL.flatMap { url -> ReferenceImageInput? in
+                    guard url != revisionURL else { return nil }
+                    return try unique(readImage(at: url, label: "anchor"))
+                }
+                let previous = try unique(previousImage(for: kf.id, excluding: [revisionURL, anchorURL]))
+                let characters = characterRefs.compactMap(unique)
+                let prompt = PromptComposer.composeRevision(
+                    recipe: recipe, keyframe: kf, instruction: redrawInstruction,
+                    additionalImages: [continuityAnchor, previous].compactMap { $0 } + characters
+                )
 
                 generated = try await provider.editFrame(FrameEditRequest(
-                    prompt: prompt,
+                    prompt: prompt, aspectRatio: recipe.canvas.aspectRatio, imageSize: imageSize,
+                    primaryImage: primary, continuityAnchor: continuityAnchor,
+                    previousImage: previous, characterReferences: characters
+                ))
+                operationMode = "edit_existing_frame"
+            } else if let anchorURL, !redrawsAnchor {
+                let anchorInput = try cachedAnchor ?? readImage(at: anchorURL, label: "anchor")
+                cachedAnchor = anchorInput
+                let prevInput = try previousImage(for: kf.id, excluding: [anchorURL])
+
+                generated = try await provider.editFrame(FrameEditRequest(
+                    prompt: PromptComposer.compose(recipe: recipe, keyframe: kf, isAnchor: false),
                     aspectRatio: recipe.canvas.aspectRatio,
                     imageSize: imageSize,
                     anchorImage: anchorInput,
@@ -396,7 +500,7 @@ public enum GenerationOrchestrator {
                 operationMode = prevInput == nil ? "edit_from_anchor" : "edit_from_anchor_and_prev"
             } else {
                 generated = try await provider.generateAnchor(AnchorGenerationRequest(
-                    prompt: prompt,
+                    prompt: PromptComposer.compose(recipe: recipe, keyframe: kf, isAnchor: true),
                     aspectRatio: recipe.canvas.aspectRatio,
                     imageSize: imageSize,
                     referenceImages: characterRefs
@@ -405,12 +509,27 @@ public enum GenerationOrchestrator {
             }
 
             try Task.checkCancellation()
-            if fillsMissingFrames, workspace.resolveFrameURL(for: kf.id) != nil { continue }
+            if fillsMissingFrames, try workspace.checkedFrameURL(for: kf.id) != nil { continue }
+            if targetFrameID != nil {
+                guard try workspace.checkedFrameURL(for: kf.id) == revisionURL else { throw generationInputsChanged() }
+                if let revisionURL, let revisionInput {
+                    let current = try workspace.referenceImageInput(at: revisionURL, label: revisionInput.label)
+                    guard current.data == revisionInput.data else { throw generationInputsChanged() }
+                }
+                if let approvedRecipe, try workspace.loadRecipe() != approvedRecipe {
+                    throw ProviderError.invalidResponse("The storyboard changed. Review the generation plan again.")
+                }
+            }
+            let prepared = try canvasPolicy.prepare(generated, for: kf.id, workspace: workspace, target: &outputSize)
+            try Task.checkCancellation()
             let saved = try workspace.saveFrameImage(
-                generated.data,
+                prepared.data,
                 for: kf.id,
-                fileExtension: generated.preferredFileExtension
+                fileExtension: prepared.preferredFileExtension
             )
+            if approvedImageInputs != nil {
+                generatedFingerprints[saved.frameURL] = GenerationInputReview.fingerprint(prepared.data)
+            }
             if operationMode == "anchor" {
                 anchorFrameID = kf.id
                 anchorURL = saved.frameURL

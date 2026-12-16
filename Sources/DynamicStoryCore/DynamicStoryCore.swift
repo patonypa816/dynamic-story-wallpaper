@@ -2,7 +2,7 @@ import Foundation
 
 /// Core namespace and build metadata for DynamicStoryCore.
 public enum DynamicStoryCore {
-    public static let version = "0.1.0-dev"
+    public static let version = "0.9.0-beta.1"
     public static let supportedRecipeSchemaVersion = 1
 }
 

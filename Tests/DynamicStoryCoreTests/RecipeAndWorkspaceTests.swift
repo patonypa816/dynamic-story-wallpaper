@@ -50,8 +50,44 @@ func validatorCatchesInvalidRecipe() throws {
     #expect(!report.isValid)
     let codes = Set(report.issues.map(\.code))
     #expect(codes.contains("COMIC_FRAME_COUNT_MISMATCH"))
+    #expect(throws: HEICError.self) { _ = try TimelinePlanner.plan(for: recipe) }
     #expect(codes.contains("DUPLICATE_KEYFRAME_ID"))
     #expect(codes.contains("DUPLICATE_KEYFRAME_TIME"))
+}
+
+@Test("Frame IDs cannot alias a single image on case-insensitive volumes")
+func caseOnlyFrameCollision() throws {
+    var recipe = Recipe.defaultTemplate(title: "Case", mode: .comic)
+    recipe.keyframes[1].id = recipe.keyframes[0].id.uppercased()
+    let report = RecipeValidator.validate(recipe)
+    #expect(!report.isValid)
+    #expect(report.issues.contains { $0.code == "DUPLICATE_KEYFRAME_ID" })
+    #expect(throws: HEICError.self) { _ = try TimelinePlanner.plan(for: recipe) }
+}
+
+@Test("Previews and packed wallpapers cannot overwrite active inputs and history")
+func protectArtworkFromExport() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("dsw-art-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: root) }
+    let ws = try ProjectWorkspace.initialize(at: root, title: "Art", mode: .comic)
+    var recipe = try ws.loadRecipe()
+    recipe.references = ReferenceAssetsConfig(anchorImage: "previews/anchor.png",
+                                             characterSheets: ["output/reference.heic"])
+    let original = Data("original".utf8)
+    let active = ws.framesDirectory.appendingPathComponent("k01.heic")
+    try original.write(to: active)
+    let alias = root.appendingPathComponent("linked")
+    try fm.createSymbolicLink(at: alias, withDestinationURL: ws.framesDirectory)
+    for path in ["frames/k01.heic", "linked/k01.heic", "history/k01/old.png", "references/photo.png",
+                 "previews/anchor.png", "output/reference.heic"] {
+        let url = root.appendingPathComponent(path)
+        #expect(throws: WorkspaceError.self) { try ws.checkArtworkOutput(url, recipe: recipe) }
+    }
+    #expect(throws: WorkspaceError.self) { _ = try HEICPacker.pack(workspace: ws, outputURL: active) }
+    #expect(try Data(contentsOf: active) == original)
+    try ws.checkArtworkOutput(ws.outputDirectory.appendingPathComponent("test.heic"), recipe: recipe)
+    try ws.checkArtworkOutput(ws.previewsDirectory.appendingPathComponent("test.png"), recipe: recipe)
 }
 
 @Test("ProjectWorkspace initializes, archives overwritten frames to history, restores, and exports sanitized recipe")

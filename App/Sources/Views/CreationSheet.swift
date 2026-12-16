@@ -223,8 +223,12 @@ struct CreationSheet: View {
     private var providerNote: some View {
         HStack {
             if store.storytellerCredentialReady {
-                Text(store.effectiveStorytellerModel).lineLimit(1).truncationMode(.middle)
-                Text(t("· 每次请求仅生成文字，可能计费。", "· Each text request may incur a fee.")).fixedSize()
+                let host = (try? ServiceEndpoint.validated(store.effectiveStorytellerURL))?.host ?? "—"
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(host) · \(store.effectiveStorytellerModel)").lineLimit(2).textSelection(.enabled)
+                    Text(t("生成时仅发送创意和分镜相关文字，可能计费。", "Each generation sends creative text only and may incur a fee."))
+                        .font(.caption)
+                }
             } else {
                 Text(t("先在设置中添加编剧模型与密钥。", "Set up a storyteller model and API key to begin."))
             }

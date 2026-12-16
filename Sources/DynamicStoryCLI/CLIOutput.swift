@@ -71,7 +71,7 @@ enum CLIOutput {
             return CLIFailure(
                 code: "CREDENTIAL_ERROR",
                 message: credErr.localizedDescription,
-                hint: "Configure your BYOK key with `dsw auth set <account>` or set the matching environment variable."
+                hint: "Save your key with `dsw auth set <account> [--base-url <url>]` for this endpoint. Re-save legacy storyteller and gateway keys."
             )
         }
         if let heicErr = error as? HEICError {
@@ -85,7 +85,7 @@ enum CLIOutput {
             case .qaFailed(let report):
                 let hint = report.needsAutoAlignCount > 0 && report.rejectedCount == 0 && report.missingCount == 0
                     ? "Re-run with `--auto-align` to automatically repair small rigid shifts."
-                    : "Run `dsw qa <project-dir> --json` and regenerate missing or rejected frames."
+                    : "Run `dsw qa <project-dir> --json` to identify frames. Replace missing or rejected images, or fit mixed sizes in the app."
                 return CLIFailure(code: "QA_FAILED", message: heicErr.localizedDescription, hint: hint)
             default:
                 return CLIFailure(code: "HEIC_ERROR", message: heicErr.localizedDescription)
@@ -100,7 +100,7 @@ enum CLIOutput {
         return CLIFailure(code: "UNEXPECTED_ERROR", message: error.localizedDescription)
     }
 
-    private static func printJSON<T: Encodable>(_ value: T) {
+    static func printJSON<T: Encodable>(_ value: T) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         if let data = try? encoder.encode(value), let str = String(data: data, encoding: .utf8) {
