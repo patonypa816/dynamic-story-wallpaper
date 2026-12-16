@@ -44,7 +44,7 @@ public enum ImageCodec {
 
     public static func loadCGImage(at url: URL) throws -> CGImage {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+              let cgImage = displayImage(from: src) else {
             throw ImagingError.failedToLoadImage(url)
         }
         return cgImage

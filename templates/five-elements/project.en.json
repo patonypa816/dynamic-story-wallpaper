@@ -1,0 +1,59 @@
+{
+  "canvas": {
+    "anchorStrategy": "anchor",
+    "aspectRatio": "16:9",
+    "imageSize": "2K",
+    "safeAreaPreset": "macos-standard"
+  },
+  "keyframes": [
+    {
+      "action": "Soft gold light filters through the grain of the paper.",
+      "id": "k01_morning",
+      "light": "Morning glow",
+      "reference": "anchor",
+      "time": "10:00"
+    },
+    {
+      "action": "Warm ivory sets off the jade and vermilion.",
+      "id": "k02_day",
+      "light": "Daylight",
+      "reference": "anchor",
+      "time": "13:30"
+    },
+    {
+      "action": "The last light catches the gilded seams.",
+      "id": "k03_evening",
+      "light": "Evening",
+      "reference": "anchor",
+      "time": "17:30"
+    },
+    {
+      "action": "Fine gold lines glimmer against an indigo sky.",
+      "id": "k04_night",
+      "light": "Night",
+      "reference": "anchor",
+      "time": "20:00"
+    }
+  ],
+  "mode": "lighting",
+  "schedule": {
+    "darkAppearanceFrame": "20:00",
+    "driver": "solar",
+    "lightAppearanceFrame": "13:30",
+    "nightRange": {
+      "end": "08:00",
+      "start": "20:00"
+    },
+    "targetFrameCount": 24
+  },
+  "schemaVersion": 1,
+  "styleBible": {
+    "artStyle": "Mineral pigments on textured paper with gold leaf, in jade, vermilion, ivory and indigo.",
+    "lockedElements": [
+      "All contours, gilded seams and paper grain",
+      "Negative space at top left and a flame shape at top right"
+    ],
+    "safeAreaRule": "Keep the upper left clear. Arcs of color rise from the lower half to the upper right, clear of the menu bar and Dock."
+  },
+  "title": "Five Elements"
+}

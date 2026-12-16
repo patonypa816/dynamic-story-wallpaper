@@ -1,0 +1,59 @@
+{
+  "canvas": {
+    "anchorStrategy": "anchor",
+    "aspectRatio": "16:9",
+    "imageSize": "2K",
+    "safeAreaPreset": "macos-standard"
+  },
+  "keyframes": [
+    {
+      "action": "淡金色晨光透过浅色纸纹。",
+      "id": "k01_morning",
+      "light": "晨光",
+      "reference": "anchor",
+      "time": "10:00"
+    },
+    {
+      "action": "明亮的暖白底色衬出青绿与朱砂。",
+      "id": "k02_day",
+      "light": "白昼",
+      "reference": "anchor",
+      "time": "13:30"
+    },
+    {
+      "action": "落日余晖映亮色带的金边。",
+      "id": "k03_evening",
+      "light": "暮色",
+      "reference": "anchor",
+      "time": "17:30"
+    },
+    {
+      "action": "靛青色夜幕中仍可看见金色轮廓。",
+      "id": "k04_night",
+      "light": "夜色",
+      "reference": "anchor",
+      "time": "20:00"
+    }
+  ],
+  "mode": "lighting",
+  "schedule": {
+    "darkAppearanceFrame": "20:00",
+    "driver": "solar",
+    "lightAppearanceFrame": "13:30",
+    "nightRange": {
+      "end": "08:00",
+      "start": "20:00"
+    },
+    "targetFrameCount": 24
+  },
+  "schemaVersion": 1,
+  "styleBible": {
+    "artStyle": "抽象矿物颜料与金箔画，青绿、朱砂、米白与靛蓝。",
+    "lockedElements": [
+      "固定所有色带、金线和纸纹的位置",
+      "保持左上方留白与右上方火焰形轮廓"
+    ],
+    "safeAreaRule": "左上留白，主要色带从画面下方向右上方延展，避开菜单栏和程序坞。"
+  },
+  "title": "五行晨昼暮夜"
+}

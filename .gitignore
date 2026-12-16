@@ -45,3 +45,9 @@ secrets/
 /outputs/
 /workspace/
 /tmp/
+/dist/
+*.dmg
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile

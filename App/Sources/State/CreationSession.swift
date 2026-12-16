@@ -185,4 +185,6 @@ struct GenerationReview: Identifiable {
     let isBatch: Bool
     let anchorURL: URL?
     let targetURL: URL?
+    let inputs: GenerationInputReview
+    let canvas: FrameCanvas
 }

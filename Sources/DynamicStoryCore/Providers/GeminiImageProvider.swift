@@ -37,16 +37,11 @@ public struct GeminiImageProvider: ImageEditProvider {
     }
 
     public func editFrame(_ request: FrameEditRequest) async throws -> GeneratedImage {
-        var refs: [ReferenceImageInput] = [request.anchorImage]
-        if let prev = request.previousImage {
-            refs.append(prev)
-        }
-        refs.append(contentsOf: request.characterReferences)
-        return try await execute(
+        try await execute(
             prompt: request.prompt,
             aspectRatio: request.aspectRatio,
             imageSize: request.imageSize,
-            references: refs
+            references: request.referenceImages
         )
     }
 
@@ -84,7 +79,7 @@ public struct GeminiImageProvider: ImageEditProvider {
     ) async throws -> GeneratedImage {
         let urlString = "\(baseURL)/v1beta/interactions"
         guard let url = URL(string: urlString) else {
-            throw ProviderError.invalidEndpoint(urlString)
+            throw ProviderError.invalidEndpoint("Gemini Interactions")
         }
 
         var inputBlocks: [[String: Any]] = references.map { ref in
@@ -102,7 +97,6 @@ public struct GeminiImageProvider: ImageEditProvider {
         let payload: [String: Any] = [
             "model": model,
             "input": inputBlocks,
-            "response_modalities": ["image"],
             "response_format": [
                 "type": "image",
                 "mime_type": "image/png",
@@ -123,7 +117,7 @@ public struct GeminiImageProvider: ImageEditProvider {
     ) async throws -> GeneratedImage {
         let urlString = "\(baseURL)/v1beta/models/\(model):generateContent"
         guard let url = URL(string: urlString) else {
-            throw ProviderError.invalidEndpoint(urlString)
+            throw ProviderError.invalidEndpoint("Gemini generateContent")
         }
 
         var parts: [[String: Any]] = references.map { ref in
@@ -160,33 +154,19 @@ public struct GeminiImageProvider: ImageEditProvider {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if apiStyle == .interactions {
+            req.setValue("2026-05-20", forHTTPHeaderField: "Api-Revision")
+        }
         req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
 
-        let resp = try await transport.send(req)
-        guard (200..<300).contains(resp.statusCode) else {
-            let rawText = String(data: resp.body, encoding: .utf8) ?? "<binary error body>"
-            let safeText = SecretRedactor.redact(String(rawText.prefix(600)), secrets: [apiKey])
-            let hint: String?
-            switch resp.statusCode {
-            case 401, 403:
-                hint = "Check your Gemini API key via `dsw auth status` or update it via `dsw auth set gemini`."
-            case 429:
-                hint = "Rate limit or quota exceeded. Wait briefly or switch to a lower-tier model."
-            case 400:
-                hint = "Verify model name ('\(model)'), apiStyle ('\(apiStyle.rawValue)'), and imageSize support."
-            default:
-                hint = nil
-            }
-            throw ProviderError.httpError(statusCode: resp.statusCode, message: safeText, hint: hint)
-        }
-        return resp
+        return try await transport.sendProviderRequest(req)
     }
 
     // MARK: - Response Parsing
 
     private func parseInteractionsImage(from data: Data) throws -> GeneratedImage {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw ProviderError.invalidResponse("Root JSON is not an object.")
         }
 
@@ -196,6 +176,8 @@ public struct GeminiImageProvider: ImageEditProvider {
         // Standard v1/v1beta steps schema: steps[].type == "model_output" -> content[].type == "image"
         if let steps = root["steps"] as? [[String: Any]] {
             for step in steps {
+                // Edits may echo user input. Only the model's output can become a new frame.
+                if let type = step["type"] as? String, type != "model_output" { continue }
                 guard let content = step["content"] as? [[String: Any]] else { continue }
                 for item in content {
                     let type = (item["type"] as? String)?.lowercased()
@@ -227,20 +209,25 @@ public struct GeminiImageProvider: ImageEditProvider {
         }
 
         guard let found = lastImage else {
-            throw ProviderError.noImageReturned(textNotes.joined(separator: " "))
+            throw ProviderError.noImageReturned("Check that the model supports image output and review the prompt.")
         }
         return GeneratedImage(
             data: found.data,
             mimeType: found.mime,
-            textNote: textNotes.isEmpty ? nil : textNotes.joined(separator: "\n")
+            textNote: sanitizedNotes(textNotes)
         )
     }
 
     private func parseGenerateContentImage(from data: Data) throws -> GeneratedImage {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let candidates = root["candidates"] as? [[String: Any]],
-              let first = candidates.first,
-              let content = first["content"] as? [String: Any],
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw ProviderError.invalidResponse("Root JSON is not an object.")
+        }
+        let first = (root["candidates"] as? [[String: Any]])?.first
+        let block = (root["promptFeedback"] as? [String: Any])?["blockReason"] as? String
+        if block != nil || ["SAFETY", "IMAGE_SAFETY", "PROHIBITED_CONTENT"].contains(first?["finishReason"] as? String ?? "") {
+            throw ProviderError.noImageReturned("The provider blocked this request. Review the prompt and reference images.")
+        }
+        guard let content = first?["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]] else {
             throw ProviderError.invalidResponse("Missing candidates[0].content.parts in generateContent response.")
         }
@@ -260,12 +247,17 @@ public struct GeminiImageProvider: ImageEditProvider {
         }
 
         guard let found = lastImage else {
-            throw ProviderError.noImageReturned(textNotes.joined(separator: " "))
+            throw ProviderError.noImageReturned("Check that the model supports image output and review the prompt.")
         }
         return GeneratedImage(
             data: found.data,
             mimeType: found.mime,
-            textNote: textNotes.isEmpty ? nil : textNotes.joined(separator: "\n")
+            textNote: sanitizedNotes(textNotes)
         )
+    }
+
+    private func sanitizedNotes(_ notes: [String]) -> String? {
+        guard !notes.isEmpty else { return nil }
+        return SecretRedactor.redact(notes.joined(separator: "\n"), secrets: [apiKey])
     }
 }

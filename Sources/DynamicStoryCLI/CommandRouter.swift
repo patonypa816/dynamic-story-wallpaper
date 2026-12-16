@@ -20,6 +20,13 @@ struct ParsedArgs {
         names.contains { flags.contains($0) }
     }
 
+    /// Never silently ignore a misspelled destination or action on a command that may send data.
+    func checkServiceArguments(_ allowedFlags: Set<String>) throws {
+        guard flags.isSubset(of: allowedFlags.union(["--json"])), positionals.count <= 1 else {
+            throw CLIFailure(code: "INVALID_ARGUMENT", message: "Unexpected arguments. Check `dsw --help`.")
+        }
+    }
+
     static func parse(_ raw: [String], valueOptions: Set<String>) throws -> ParsedArgs {
         var positionals: [String] = []
         var flags = Set<String>()
@@ -28,8 +35,11 @@ struct ParsedArgs {
         var i = 0
         while i < raw.count {
             let token = raw[i]
-            if valueOptions.contains(token) {
-                guard i + 1 < raw.count else {
+            if token.hasPrefix("--base-url="), valueOptions.contains("--base-url") {
+                options["--base-url"] = String(token.dropFirst("--base-url=".count))
+                i += 1
+            } else if valueOptions.contains(token) {
+                guard i + 1 < raw.count, !raw[i + 1].hasPrefix("--") else {
                     throw CLIFailure(
                         code: "MISSING_OPTION_VALUE",
                         message: "Option '\(token)' requires a value.",
@@ -223,8 +233,39 @@ enum CommandRouter {
         CLIOutput.emitSuccess(command: "validate", payload: report, asJSON: parsed.asJSON) {
             let warnCount = report.issues.filter { $0.severity == .warning }.count
             let frameInfo = report.existingFrameFiles.map { " (\($0)/\(report.keyframeCount) frame images present)" } ?? ""
-            return "Valid recipe\(frameInfo). Warnings: \(warnCount)"
+            let notes = report.issues.filter { $0.severity == .warning }.map { "[\($0.code)] \($0.message)" }
+            return (["Valid recipe\(frameInfo). Warnings: \(warnCount)"] + notes).joined(separator: "\n")
         }
+    }
+
+    private static func credentials(for account: CredentialAccount, override: String?) throws -> EndpointCredentials {
+        let baseURL: String
+        if let override {
+            baseURL = override
+        } else {
+            switch account {
+            case .gemini: baseURL = GeminiImageProvider.defaultBaseURL
+            case .openai: baseURL = OpenAIImageProvider.defaultBaseURL
+            case .storyteller: baseURL = StorytellerConfig().baseURL
+            case .customImage:
+                throw CLIFailure(code: "MISSING_BASE_URL", message: "A custom service requires --base-url.")
+            }
+        }
+        do {
+            return try EndpointCredentials(account: account, baseURL: baseURL, allowExplicitEnvironment: override != nil)
+        } catch {
+            throw CLIFailure(code: "INVALID_BASE_URL", message: error.localizedDescription)
+        }
+    }
+
+    private static func announceRequest(_ credentials: EndpointCredentials, sending: String, legacy: Bool = false) {
+        if legacy {
+            fputs("Ignoring legacy recipe service settings. Use --base-url and re-save the key for a custom service.\n", stderr)
+        }
+        // Print only the origin. The path may contain private gateway or tenant identifiers.
+        guard let url = URL(string: credentials.baseURL), let scheme = url.scheme, let host = url.host else { return }
+        let port = url.port.map { ":\($0)" } ?? ""
+        fputs("Sending \(sending) to \(scheme)://\(host)\(port).\n", stderr)
     }
 
     private static func runAuth(_ raw: [String]) async throws {
@@ -236,9 +277,14 @@ enum CommandRouter {
             )
         }
         let rest = Array(raw.dropFirst())
-        let parsed = try ParsedArgs.parse(rest, valueOptions: [])
-        let store = KeychainCredentialStore()
-        let resolver = CredentialResolver(store: store)
+        let parsed = try ParsedArgs.parse(rest, valueOptions: ["--base-url"])
+        try parsed.checkServiceArguments(["--from-stdin"])
+        let override = parsed.option("--base-url")
+        let selected = parsed.positionals.first.flatMap(CredentialAccount.init(rawValue:))
+        if (parsed.positionals.first != nil || override != nil) && selected == nil {
+            throw CLIFailure(code: "INVALID_ACCOUNT", message: "Specify one account for this service address.")
+        }
+        let accounts = selected.map { [$0] } ?? CredentialAccount.allCases
 
         switch action {
         case "status":
@@ -246,28 +292,35 @@ enum CommandRouter {
                 let keychainService: String
                 let accounts: [CredentialStatus]
             }
-            let statuses = resolver.allStatuses()
+            let statuses = try accounts.map { account -> CredentialStatus in
+                if account == .customImage, selected == nil {
+                    return CredentialStatus(account: account, configured: false, source: .none)
+                }
+                return try credentials(for: account, override: override).status()
+            }
             CLIOutput.emitSuccess(
                 command: "auth",
-                payload: AuthStatusPayload(keychainService: store.service, accounts: statuses),
+                payload: AuthStatusPayload(keychainService: KeychainCredentialStore.defaultService, accounts: statuses),
                 asJSON: parsed.asJSON
             ) {
                 statuses.map { st in
                     let src = st.configured
                         ? (st.environmentVariable.map { "env:\($0)" } ?? st.source.rawValue)
                         : "not configured"
-                    return "\(st.account.rawValue): \(src)"
+                    let shared = st.reusedAccount.map { " (shared from \($0.rawValue))" } ?? ""
+                    return "\(st.account.rawValue): \(src)\(shared)"
                 }.joined(separator: "\n")
             }
 
         case "set":
-            guard let accRaw = parsed.positionals.first, let account = CredentialAccount(rawValue: accRaw) else {
+            guard let account = selected else {
                 throw CLIFailure(
                     code: "INVALID_ACCOUNT",
                     message: "Specify a valid account: gemini | storyteller | openai | custom_image.",
                     hint: "Example: dsw auth set gemini"
                 )
             }
+            let destination = try credentials(for: account, override: override)
             let secret: String
             if parsed.hasFlag("--from-stdin") || isatty(STDIN_FILENO) == 0 {
                 let data = FileHandle.standardInput.readDataToEndOfFile()
@@ -278,7 +331,7 @@ enum CommandRouter {
                 }
                 secret = String(cString: cStr).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            try store.setSecret(secret, for: account)
+            try destination.setSecret(secret)
             struct AuthSetPayload: Codable, Sendable {
                 let account: CredentialAccount
                 let storedInKeychain: Bool
@@ -292,26 +345,17 @@ enum CommandRouter {
             }
 
         case "verify":
-            let accounts: [CredentialAccount]
-            if let accRaw = parsed.positionals.first {
-                guard let single = CredentialAccount(rawValue: accRaw) else {
-                    throw CLIFailure(
-                        code: "INVALID_ACCOUNT",
-                        message: "Specify a valid account: gemini | storyteller | openai | custom_image.",
-                        hint: "Example: dsw auth verify gemini --json"
-                    )
-                }
-                accounts = [single]
-            } else {
-                accounts = CredentialAccount.allCases.filter { resolver.status(for: $0).configured }
-            }
-
             var results: [CredentialVerificationResult] = []
             for account in accounts {
-                if let secret = try? resolver.resolve(for: account) {
-                    let res = await CredentialValidator.verify(account: account, apiKey: secret)
+                if account == .customImage, selected == nil { continue }
+                let destination = try credentials(for: account, override: override)
+                if let secret = try? destination.resolve() {
+                    announceRequest(destination, sending: "a credential verification request")
+                    let res = await CredentialValidator.verify(
+                        account: account, apiKey: secret, baseURLOverride: destination.baseURL
+                    )
                     results.append(res)
-                } else {
+                } else if selected != nil {
                     results.append(CredentialVerificationResult(
                         account: account,
                         state: .unconfigured,
@@ -325,9 +369,21 @@ enum CommandRouter {
                 let results: [CredentialVerificationResult]
             }
             let allValid = !results.isEmpty && results.allSatisfy { $0.state == .valid }
+            let payload = AuthVerifyPayload(allValid: allValid, results: results)
+            if parsed.asJSON, !allValid {
+                CLIOutput.printJSON(CLIEnvelope(
+                    ok: false, command: "auth", data: payload,
+                    error: CLIErrorPayload(
+                        code: "AUTH_VERIFICATION_INCOMPLETE",
+                        message: results.isEmpty ? "No configured API keys to verify." : "Not all credentials were verified.",
+                        hint: "Check each result. Rate limits and unrecognized replies do not prove a key is invalid."
+                    )
+                ))
+                exit(1)
+            }
             CLIOutput.emitSuccess(
                 command: "auth",
-                payload: AuthVerifyPayload(allValid: allValid, results: results),
+                payload: payload,
                 asJSON: parsed.asJSON
             ) {
                 if results.isEmpty {
@@ -342,14 +398,14 @@ enum CommandRouter {
             }
 
         case "delete":
-            guard let accRaw = parsed.positionals.first, let account = CredentialAccount(rawValue: accRaw) else {
+            guard let account = selected else {
                 throw CLIFailure(
                     code: "INVALID_ACCOUNT",
                     message: "Specify a valid account: gemini | storyteller | openai | custom_image.",
                     hint: "Example: dsw auth delete gemini"
                 )
             }
-            try store.deleteSecret(for: account)
+            try credentials(for: account, override: override).deleteSecret()
             struct AuthDeletePayload: Codable, Sendable {
                 let account: CredentialAccount
                 let deleted: Bool
@@ -373,6 +429,7 @@ enum CommandRouter {
 
     private static func runStoryboard(_ raw: [String]) async throws {
         let parsed = try ParsedArgs.parse(raw, valueOptions: ["--idea", "--mode", "--frames", "--model", "--base-url"])
+        try parsed.checkServiceArguments(["--draft-only"])
         guard let dirPath = parsed.positionals.first else {
             throw CLIFailure(
                 code: "MISSING_ARGUMENT",
@@ -397,15 +454,11 @@ enum CommandRouter {
         if parsed.option("--frames") != nil, frames == nil {
             throw CLIFailure(code: "INVALID_FRAME_COUNT", message: "Provide an integer for --frames.")
         }
-        let baseURL = parsed.option("--base-url")
-            ?? existing.providers?.storyteller?.baseURL
-            ?? "https://generativelanguage.googleapis.com/v1beta/openai"
-        let model = parsed.option("--model")
-            ?? existing.providers?.storyteller?.model
-            ?? "gemini-4-hydrogen"
-
-        let apiKey = try CredentialResolver().resolve(for: .storyteller)
-        let storyteller = OpenAICompatibleStoryteller(apiKey: apiKey, baseURL: baseURL, model: model)
+        let destination = try credentials(for: .storyteller, override: parsed.option("--base-url"))
+        let model = parsed.option("--model") ?? StorytellerConfig().model
+        let apiKey = try destination.resolve()
+        let storyteller = OpenAICompatibleStoryteller(apiKey: apiKey, baseURL: destination.baseURL, model: model)
+        announceRequest(destination, sending: "story idea and storyboard settings (text only)", legacy: existing.providers != nil)
         var draft = try await storyteller.generateRecipeDraft(StoryboardRequest(
             idea: idea,
             mode: mode,
@@ -413,7 +466,7 @@ enum CommandRouter {
             nightStart: existing.schedule.nightRange.start,
             nightEnd: existing.schedule.nightRange.end
         ))
-        draft.providers = existing.providers
+        if !parsed.hasFlag("--draft-only") { draft.providers = existing.providers }
         draft.references = existing.references
         draft.schedule.driver = existing.schedule.driver
         draft.canvas.imageSize = existing.canvas.imageSize
@@ -458,7 +511,7 @@ enum CommandRouter {
     }
 
     private static func runGenerate(_ raw: [String]) async throws {
-        let parsed = try ParsedArgs.parse(raw, valueOptions: ["--frame", "--model", "--api-style", "--size", "--base-url"])
+        let parsed = try ParsedArgs.parse(raw, valueOptions: ["--frame", "--model", "--api-style", "--size", "--base-url", "--instruction", "--expect-plan"])
         if parsed.hasFlag("--help", "-h") {
             printUsage()
             return
@@ -471,6 +524,7 @@ enum CommandRouter {
             )
         }
 
+        try parsed.checkServiceArguments(["--anchor-only", "--skip-existing", "--regenerate-all", "--fit-canvas", "--dry-run"])
         let targetFrameID = parsed.option("--frame")
         let anchorOnly = parsed.hasFlag("--anchor-only")
         let regenerateAll = parsed.hasFlag("--regenerate-all")
@@ -486,9 +540,18 @@ enum CommandRouter {
 
         let ws = try ProjectWorkspace.open(at: URL(fileURLWithPath: dirPath))
         let recipe = try ws.loadRecipe()
-        let apiKey = try CredentialResolver().resolve(for: .gemini)
-
-        let model = parsed.option("--model") ?? recipe.providers?.imageProvider.model ?? GeminiImageProvider.defaultModel
+        let instruction = parsed.option("--instruction")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let instruction {
+            guard !instruction.isEmpty, let targetFrameID, ws.resolveFrameURL(for: targetFrameID) != nil else {
+                throw CLIFailure(code: "INVALID_ARGUMENT",
+                                 message: "--instruction requires nonempty text and --frame with an existing image.")
+            }
+        }
+        let destination = try credentials(for: .gemini, override: parsed.option("--base-url"))
+        let model = parsed.option("--model") ?? GeminiImageProvider.defaultModel
+        guard !model.isEmpty, model.allSatisfy({ $0.isLetter || $0.isNumber || "-._".contains($0) }) else {
+            throw CLIFailure(code: "INVALID_MODEL", message: "Use a Gemini model ID without URL components.")
+        }
         let apiStyle: GeminiAPIStyle
         if let styleRaw = parsed.option("--api-style") {
             guard let parsedStyle = GeminiAPIStyle(rawValue: styleRaw) else {
@@ -500,10 +563,9 @@ enum CommandRouter {
             }
             apiStyle = parsedStyle
         } else {
-            apiStyle = recipe.providers?.imageProvider.apiStyle ?? .interactions
+            apiStyle = .interactions
         }
 
-        let baseURL = parsed.option("--base-url") ?? recipe.providers?.imageProvider.baseURL ?? GeminiImageProvider.defaultBaseURL
         let sizeOverride: ImageSizePreset?
         if let sizeRaw = parsed.option("--size") {
             guard let preset = ImageSizePreset(rawValue: sizeRaw.uppercased()) else {
@@ -518,24 +580,66 @@ enum CommandRouter {
             sizeOverride = nil
         }
 
-        let provider = GeminiImageProvider(
-            apiKey: apiKey,
-            model: model,
-            apiStyle: apiStyle,
-            baseURL: baseURL
+        let validation = RecipeValidator.validate(recipe, workspace: ws)
+        guard validation.isValid else { throw HEICError.invalidRecipe(validation.issues) }
+        let canvas = FrameCanvas(workspace: ws, recipe: recipe)
+        try canvas.checkForDrawing()
+        let frameIDs = try GenerationOrchestrator.plannedFrameIDs(
+            workspace: ws, recipe: recipe, targetFrameID: targetFrameID, anchorOnly: anchorOnly, skipExisting: !regenerateAll
         )
-
         let asJSON = parsed.asJSON
-        let records = try await GenerationOrchestrator.generate(
-            workspace: ws,
-            provider: provider,
-            targetFrameID: targetFrameID,
-            anchorOnly: anchorOnly,
-            skipExisting: !regenerateAll,
-            imageSizeOverride: sizeOverride
-        ) { current, total, frameID in
-            if !asJSON {
-                fputs("[\(current)/\(total)] Generating frame '\(frameID)'...\n", stderr)
+        let inputs = try GenerationOrchestrator.reviewImageInputs(
+            workspace: ws, recipe: recipe, targetFrameID: targetFrameID, frameIDs: frameIDs
+        )
+        if parsed.hasFlag("--dry-run") || parsed.option("--expect-plan") != nil {
+            let plan = try DrawingPlan(
+                recipe: recipe, endpoint: destination.baseURL, model: model, apiStyle: apiStyle,
+                size: sizeOverride ?? recipe.canvas.imageSize ?? .k2, canvas: canvas, inputs: inputs,
+                frameIDs: frameIDs, target: targetFrameID, anchorOnly: anchorOnly, regenerate: regenerateAll,
+                fit: parsed.hasFlag("--fit-canvas"), instruction: instruction
+            )
+            if let expected = parsed.option("--expect-plan"), expected != plan.planID {
+                throw CLIFailure(code: "PLAN_CHANGED", message: "Drawing plan changed. No request was sent.",
+                                 hint: "Run --dry-run again and review the new plan before proceeding.")
+            }
+            if parsed.hasFlag("--dry-run") {
+                CLIOutput.emitSuccess(command: "generate", payload: plan, asJSON: asJSON) { plan.summary }
+                return
+            }
+        }
+        let records: [GeneratedFrameRecord]
+        if frameIDs.isEmpty {
+            records = []
+        } else {
+            let provider = GeminiImageProvider(
+                apiKey: try destination.resolve(), model: model, apiStyle: apiStyle, baseURL: destination.baseURL
+            )
+            let images = inputs.kinds.map {
+                switch $0 {
+                case .existingFrame: "existing frame"
+                case .anchor: "anchor image"
+                case .previousFrame: "previous frame"
+                case .characterReference: "character reference"
+                }
+            }
+            let materials = (["image prompts"] + images).joined(separator: ", ")
+            announceRequest(destination, sending: materials, legacy: recipe.providers != nil)
+            records = try await GenerationOrchestrator.generate(
+                workspace: ws,
+                provider: provider,
+                targetFrameID: targetFrameID,
+                anchorOnly: anchorOnly,
+                skipExisting: !regenerateAll,
+                imageSizeOverride: sizeOverride,
+                approvedFrameIDs: frameIDs,
+                approvedRecipe: recipe,
+                approvedImageInputs: inputs,
+                redrawInstruction: instruction,
+                canvasPolicy: parsed.hasFlag("--fit-canvas") ? .fit : .strict
+            ) { current, total, frameID in
+                if !asJSON {
+                    fputs("[\(current)/\(total)] Generating frame '\(frameID)'...\n", stderr)
+                }
             }
         }
 
@@ -572,13 +676,7 @@ enum CommandRouter {
         let ws = try ProjectWorkspace.open(at: URL(fileURLWithPath: dirPath))
         let report = try AlignmentQAEngine.evaluate(workspace: ws, autoAlign: parsed.hasFlag("--auto-align"))
 
-        // Persist latest QA report inside previews/qa-report.json for app & agent reuse.
-        try ws.ensureDirectoriesExist()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        if let reportData = try? encoder.encode(report) {
-            try? reportData.write(to: ws.previewsDirectory.appendingPathComponent("qa-report.json"), options: .atomic)
-        }
+        try ws.saveQAReport(report)
 
         CLIOutput.emitSuccess(command: "qa", payload: report, asJSON: parsed.asJSON) {
             var lines: [String] = [
@@ -610,6 +708,15 @@ enum CommandRouter {
 
         let includeSafeArea = parsed.hasFlag("--safe-area")
         let outputPathOverride = parsed.option("-o", "--output")
+        func previewDestination(_ fileName: String) throws -> URL {
+            let url = outputPathOverride.map { URL(fileURLWithPath: $0) }
+                ?? ws.previewsDirectory.appendingPathComponent(fileName)
+            guard url.pathExtension.lowercased() == "png" else {
+                throw CLIFailure(code: "INVALID_PREVIEW_DESTINATION", message: "Choose a separate .png file for the preview.")
+            }
+            try ws.checkArtworkOutput(url, recipe: recipe)
+            return url
+        }
 
         struct PreviewPayload: Codable, Sendable {
             let kind: String
@@ -623,12 +730,11 @@ enum CommandRouter {
             guard let frameURL = ws.resolveFrameURL(for: frameID) else {
                 throw WorkspaceError.frameNotFound(frameID)
             }
+            let outURL = try previewDestination("safe-area-\(frameID).png")
             let cgImg = try ImageCodec.loadCGImage(at: frameURL)
             let kf = recipe.keyframes.first { $0.id == frameID }
             let label = kf.map { "\($0.time.formatted)  \($0.id)" } ?? frameID
             let rendered = try PreviewRenderer.renderSafeAreaOverlay(image: cgImg, label: label)
-            let outURL = outputPathOverride.map { URL(fileURLWithPath: $0) }
-                ?? ws.previewsDirectory.appendingPathComponent("safe-area-\(frameID).png")
             try ImageCodec.writePNG(rendered, to: outURL)
 
             CLIOutput.emitSuccess(
@@ -648,10 +754,9 @@ enum CommandRouter {
         }
 
         // Default: contact sheet across all keyframes (with optional QA badges if qa-report.json exists)
+        let outURL = try previewDestination("contact-sheet.png")
         var qaMap: [String: QAStatus] = [:]
-        let qaFile = ws.previewsDirectory.appendingPathComponent("qa-report.json")
-        if let qaData = try? Data(contentsOf: qaFile),
-           let qaReport = try? JSONDecoder().decode(QAReport.self, from: qaData) {
+        if let qaReport = ws.recentQAReport(for: recipe) {
             for f in qaReport.frames {
                 qaMap[f.frameID] = f.status
             }
@@ -672,8 +777,6 @@ enum CommandRouter {
             title: recipe.title,
             includeSafeArea: includeSafeArea || !parsed.hasFlag("--no-safe-area")
         )
-        let outURL = outputPathOverride.map { URL(fileURLWithPath: $0) }
-            ?? ws.previewsDirectory.appendingPathComponent("contact-sheet.png")
         try ImageCodec.writePNG(sheet, to: outURL)
 
         CLIOutput.emitSuccess(
@@ -772,15 +875,13 @@ enum CommandRouter {
             )
         }
         let ws = try ProjectWorkspace.open(at: URL(fileURLWithPath: dirPath))
-        let sanitized = try ws.loadRecipe().exportSanitized()
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        var data = try encoder.encode(sanitized)
-        data.append(0x0A)
         let outURL = URL(fileURLWithPath: outPath)
-        try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: outURL, options: .atomic)
+        let sanitized: Recipe
+        do {
+            sanitized = try ws.exportSharedRecipe(to: outURL)
+        } catch let error as InvalidRecipeDestination {
+            throw CLIFailure(code: "INVALID_RECIPE_DESTINATION", message: error.localizedDescription)
+        }
 
         struct ExportPayload: Codable, Sendable {
             let outputPath: String
@@ -805,9 +906,9 @@ enum CommandRouter {
         Usage:
           dsw init <dir> --mode <lighting|comic> [--title <name>] [--overwrite] [--json]
           dsw validate <project-dir|project.json> [--json]
-          dsw auth <status|set|delete> [gemini|storyteller|openai] [--from-stdin] [--json]
-          dsw storyboard <project-dir> --idea "<prompt>" [--mode <lighting|comic>] [--frames <N>] [--draft-only] [--json]
-          dsw generate <project-dir> [--anchor-only | --frame <id> | --regenerate-all] [--model <id>] [--api-style <interactions|generateContent>] [--size <1K|2K|4K>] [--json]
+          dsw auth <status|set|verify|delete> [gemini|storyteller|openai|custom_image] [--base-url <url>] [--from-stdin] [--json]
+          dsw storyboard <project-dir> --idea "<prompt>" [--mode <lighting|comic>] [--frames <N>] [--model <id>] [--base-url <url>] [--draft-only] [--json]
+          dsw generate <project-dir> [--anchor-only | --frame <id> | --regenerate-all] [--model <id>] [--base-url <url>] [--api-style <interactions|generateContent>] [--size <1K|2K|4K>] [--instruction <text>] [--fit-canvas] [--dry-run] [--expect-plan <id>] [--json]
           dsw qa <project-dir> [--auto-align] [--json]
           dsw preview <project-dir> [--contact-sheet] [--safe-area] [--frame <id>] [-o <path.png>] [--json]
           dsw pack <project-dir> [-o <path.heic>] [--quality <0.1..1.0>] [--auto-align] [--skip-qa (comic only)] [--json]
@@ -816,6 +917,12 @@ enum CommandRouter {
           dsw --version [--json]
 
         Every command supports `--json` for structured machine-readable output.
+        Service settings in project.json are ignored. Custom services require an explicit --base-url.
+        Save keys with the same account and --base-url, or use DSW_STORYTELLER_API_KEY for explicit
+        storyboard endpoints and DSW_CUSTOM_IMAGE_API_KEY for custom Gemini-compatible gateways.
+        --dry-run previews the drawing plan offline. Pass its ID with --expect-plan to reject changed inputs.
+        --instruction applies once to an existing --frame. Its current image is the primary edit input.
+        --fit-canvas permits center-cropping generated images to match an existing canvas.
         Generate fills missing frames by default. `--skip-existing` is accepted for compatibility.
         """)
     }

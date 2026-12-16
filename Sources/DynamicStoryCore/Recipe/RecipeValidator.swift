@@ -170,13 +170,14 @@ public enum RecipeValidator {
                     hint: "Rename id to a filesystem-safe identifier such as 'k01'."
                 ))
             }
-            if !seenIDs.insert(frame.id).inserted {
+            // IDs become filenames. Case-only differences alias one image on common macOS volumes.
+            if !seenIDs.insert(frame.id.lowercased()).inserted {
                 issues.append(ValidationIssue(
                     severity: .error,
                     code: "DUPLICATE_KEYFRAME_ID",
                     fieldPath: "\(prefix).id",
                     message: "Duplicate keyframe id '\(frame.id)'.",
-                    hint: "Ensure every keyframe has a unique id."
+                    hint: "Give every keyframe a unique id, even when ignoring letter case."
                 ))
             }
             if !seenTimes.insert(frame.time).inserted {
@@ -201,38 +202,76 @@ public enum RecipeValidator {
             }
         }
 
+        if recipe.providers != nil {
+            issues.append(ValidationIssue(
+                severity: .warning,
+                code: "LEGACY_PROVIDER_SETTINGS",
+                fieldPath: "providers",
+                message: "Legacy service settings are ignored. Configure services and keys locally.",
+                hint: "Use App settings or explicit CLI options. Re-save old storyteller and custom keys for their address."
+            ))
+        }
+
         var existingCount: Int?
         if let workspace {
             var count = 0
-            for frame in recipe.keyframes where workspace.resolveFrameURL(for: frame.id) != nil {
-                count += 1
+            for (index, frame) in recipe.keyframes.enumerated() {
+                do {
+                    if try workspace.checkedFrameURL(for: frame.id) != nil { count += 1 }
+                } catch WorkspaceError.invalidFrameID {
+                    continue // Already reported by the frame ID check.
+                } catch {
+                    issues.append(ValidationIssue(
+                        severity: .error, code: "UNSAFE_FRAME_PATH", fieldPath: "keyframes[\(index)].id",
+                        message: "Frame images must be readable regular files in this project, without links."
+                    ))
+                }
             }
             existingCount = count
+            if !issues.contains(where: { $0.severity == .error }) {
+                let canvas = FrameCanvas(workspace: workspace, recipe: recipe)
+                for id in canvas.unreadable {
+                    issues.append(ValidationIssue(
+                        severity: .warning, code: "UNREADABLE_FRAME", fieldPath: "frames/\(id)",
+                        message: "Replace unreadable image \(id) before drawing or exporting."
+                    ))
+                }
+                for id in canvas.conflicts {
+                    guard let actual = canvas.dimensions[id], let expected = canvas.size else { continue }
+                    issues.append(ValidationIssue(
+                        severity: .warning, code: "FRAME_SIZE_MISMATCH", fieldPath: "frames/\(id)",
+                        message: "Frame \(id) is \(actual). This project requires \(expected).",
+                        hint: "Use Export in the app to fit mismatched images or replace them before drawing or packing."
+                    ))
+                }
+            }
+        }
 
-            if let anchorRel = recipe.references?.anchorImage, !anchorRel.isEmpty {
-                let anchorURL = workspace.resolveRelativePath(anchorRel)
-                if !FileManager.default.fileExists(atPath: anchorURL.path) {
+        func validateReference(_ path: String, field: String, missingCode: String) {
+            do {
+                guard ProjectWorkspace.isRelativeImagePath(path) else {
+                    throw WorkspaceError.pathEscapesWorkspace(path)
+                }
+                if let workspace, try workspace.resolveReferenceImageURL(path) == nil {
                     issues.append(ValidationIssue(
-                        severity: .warning,
-                        code: "MISSING_ANCHOR_REFERENCE",
-                        fieldPath: "references.anchorImage",
-                        message: "Reference anchor image '\(anchorRel)' does not exist on disk.",
-                        hint: "Import the reference image into references/ or clear references.anchorImage."
+                        severity: .warning, code: missingCode, fieldPath: field,
+                        message: "This reference image is missing.",
+                        hint: "Import it into references/ or clear the reference."
                     ))
                 }
+            } catch {
+                issues.append(ValidationIssue(
+                    severity: .error, code: "UNSAFE_REFERENCE_PATH", fieldPath: field,
+                    message: "Use a readable project-relative image file without links or parent-directory paths.",
+                    hint: "Import a PNG, JPEG, WebP or HEIC file into references/."
+                ))
             }
-            for (idx, sheetRel) in (recipe.references?.characterSheets ?? []).enumerated() {
-                let sheetURL = workspace.resolveRelativePath(sheetRel)
-                if !FileManager.default.fileExists(atPath: sheetURL.path) {
-                    issues.append(ValidationIssue(
-                        severity: .warning,
-                        code: "MISSING_CHARACTER_SHEET",
-                        fieldPath: "references.characterSheets[\(idx)]",
-                        message: "Character reference '\(sheetRel)' does not exist on disk.",
-                        hint: "Ensure the referenced file exists inside the project workspace."
-                    ))
-                }
-            }
+        }
+        if let path = recipe.references?.anchorImage, !path.isEmpty {
+            validateReference(path, field: "references.anchorImage", missingCode: "MISSING_ANCHOR_REFERENCE")
+        }
+        for (index, path) in (recipe.references?.characterSheets ?? []).enumerated() {
+            validateReference(path, field: "references.characterSheets[\(index)]", missingCode: "MISSING_CHARACTER_SHEET")
         }
 
         let hasError = issues.contains { $0.severity == .error }

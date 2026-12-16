@@ -81,7 +81,7 @@ struct DynamicStoryWallpaperApp: App {
                 Divider()
 
                 Button(store.t("导出动态壁纸...", "Export Dynamic Wallpaper...")) {
-                    store.showExportSheet = true
+                    store.presentExport()
                 }
                 .keyboardShortcut("e", modifiers: [.command])
                 .disabled(store.workspace == nil)

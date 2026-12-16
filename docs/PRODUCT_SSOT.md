@@ -3,6 +3,17 @@
 > **权威状态**：本文档是 `dynamic-story-wallpaper` **最终公开形态（v1.0 Public Release）的唯一真实源（Single Source of Truth）**。  
 > 仓库架构、Swift Core 引擎、`dsw` CLI、macOS SwiftUI App、Agent Skill 与对外文档均以本文档为准；任何产品范围或核心契约变更必须先更新本文档。
 
+## 当前范围 · v0.9 开源公测候选
+
+本节定义 v0.9 的交付边界，优先于下文的 v1.0 规划。仓库保持私有，完成本地安装、离线体验、安全复核和发布准备，不创建公开 Release，不涉及 Mac App Store。实际签名、公证、联网付费测试和桌面切换分别按授权和实测记录验收。
+
+- 社区配方只描述创作。共享副本移除文件引用和服务配置。旧版 v1 配方仍能打开，App 与 CLI 的凭据去向由本机可信配置或用户明确选择决定，不能由配方指定。参考图限定在项目内，发送前明确展示接收方和资料类型。
+- 以首张有效关键帧的像素尺寸为准。导入、付费生成前和导出时预检，准确指出冲突画面。由用户确认后等比缩放并居中裁切到统一画布，保护原件和历史。光影仍须通过对齐检查，漫画始终独立切幕。
+- 在不读密钥、不调用模型的情况下，可用 CLI 预览本次生成的接收方、模型、画幅、画面和本机文件。可将经确认的计划摘要传回 CLI，分镜、接收方、参数或输入图变化时拒绝发送。
+- 指定已有一幕返工时以该幕原图作为主编辑输入，包含重画母图。单次修改说明不写回分镜。批量补缺不覆盖已有画面。
+- 内置一套连环画和一套光影样片。无需密钥即可在本机创建独立项目副本、审片、修改和导出。示例应标明素材来源及分发条件。
+- 提供双语上手文档、MIT 源码许可证、实机演示、自动检查、私有候选 DMG 和可复验的发行步骤。安装包必须区分本机测试签名和 Apple Developer ID 公证版本。v1.0 规划中的通用 HTTP 模板等扩展不属于本轮。
+
 ---
 
 ## 1. 产品身份与顶层定位
@@ -15,7 +26,7 @@
 | **核心引擎库名** | `DynamicStoryCore`（Swift Package，macOS 14+，Swift 6） |
 | **开源协议** | MIT License |
 | **核心形态** | **三位一体双栖产品**：原生 macOS SwiftUI App + Agent-Native CLI/Skill + 社区可分享的 `project.json` 配方 |
-| **运行理念** | **BYOK（自带 API Key）**、纯本地原生 `ImageIO` 封装、零后台守护进程、零额外耗电的 macOS 原生 24 小时 `.heic` 动态壁纸 |
+| **运行理念** | **BYOK（自带 API Key）**、纯本地原生 `ImageIO` 封装、导出后无需后台常驻的 macOS 原生 24 小时 `.heic` 动态壁纸 |
 
 ### 解决的核心问题
 1. 现有开源打包工具（如 Equinox、wallpapper）只解决“把已有图片封成 `.heic`”的最后一公里，缺少从**剧情编排 → 一致性出图 → 对齐与安全区审片 → 单帧返工 → 原生 `.heic` 封装**的端到端工作台。
@@ -39,14 +50,15 @@
 ├── project.json          # 唯一项目配方（符合 schema v1，严禁含任何 API Key）
 ├── references/           # 可选的自有母图、角色/风格卡，以及本项目的 anchor-frame.txt 母图帧 ID
 ├── frames/               # 当前生效关键帧（如 k01.png, k02.png ...）
-├── history/              # 单帧返工的历史候选图（history/<frameId>/<timestamp>_vN.png）
+├── history/              # 单帧旧版与原始候选（按帧 ID 分目录，带时间与唯一编号）
 ├── previews/             # 接触表（contact-sheet.png）、安全区叠加预览、QA 可视化图
-└── output/               # 导出的原生 .heic 成品与 h24 元数据校验报告
+└── output/               # 导出的原生 .heic 成品，包含 h24 或 solar 排程
 ```
 
 ### 2.2 社区分享单元
-- **最小可分享单位**：纯文本 `project.json`（几 KB，**零图片、零 API Key**），严格遵循仓库内的 `docs/schemas/project.schema.json`。
-- App 与 CLI 均支持**一键导出纯净配方**（剥离本机路径敏感信息，仅保留可复现的作息、画风圣经与分镜表），社区其他用户拿到 `project.json` 并使用自己的 BYOK Key 即可复现或二创。
+- 最小分享单位为符合 [v1 结构](schemas/project.schema.json) 的 `project.json`。分享文件只包含分镜、设定与排程。App 和 `dsw export-recipe` 移除 `references` 和 `providers`，拒绝覆盖当前配方。标题和提示词原样保留，分享前人工检查私人信息。
+- 项目读写使用相对路径。参考图和生效画面需为项目内的普通文件，支持 PNG、JPEG、WebP、HEIC，禁止符号链接、硬链接和向上跳转。帧 ID 使用字母、数字、下划线、短横线，忽略大小写后仍需唯一。每个 ID 只保留一份生效图。预览和壁纸输出使用独立路径，避免覆盖原稿。
+- 旧版 `providers` 仅供读取兼容。载入时忽略服务地址，重存时省略地址。其余旧偏好不决定实际请求。`validate` 报告 `LEGACY_PROVIDER_SETTINGS`。凭据和地址迁移见[隐私说明](PRIVACY.md)。
 
 ---
 
@@ -58,6 +70,10 @@
 
 App 或 CLI 首次保存关键帧时，将项目母图的帧 ID 写入 `references/anchor-frame.txt`。续画、跨进程重开与对齐 QA 均沿用该帧。生图时，用户明确指定且可用的 `references.anchorImage` 优先于项目母图。旧项目、直接复制素材的项目或母图记录已失效的项目，优先使用配方首帧，缺失时采用时间最早的已有帧。该本地记录不随纯净配方分享。
 
+输出画布采用项目母图按 EXIF 方向显示的像素尺寸，单独的风格参考图不决定画布。已有图尺寸不符或不可读时，先替换或在 App 中复核并统一尺寸，再继续绘制和封装。生成新图尺寸不同会在 `history/<帧 ID>/` 保存原始候选，CLI 默认中止，用户可用已有候选在 App 中适配。显式接受适配后等比缩放并居中裁切。替换已有关键帧会另行归档旧图。
+
+指定单幕重画时优先编辑当前幕原图，母图本身亦然。根据参考策略追加可用的母图、上一幕和角色参考，避免重复输入同一原图。仅在本次请求使用的修改要求不写回分镜。普通补画默认保留已有关键帧。
+
 ### 3.1 光影线（`mode: "lighting"`）
 - **适用场景**：固定机位风景、室内窗景、桌面/静物的晨昼暮夜连续光影演变。
 - **生成策略**：仅生成少量关键帧（通常 `4 ~ 8` 帧），在 **Linear RGB 线性光空间**进行多线程插值，补足至目标帧数（如 `24` 或 `48` 帧）；夜间平台期复用同一纯夜帧以显著控制 `.heic` 体积。
@@ -66,7 +82,7 @@ App 或 CLI 首次保存关键帧时，将项目母图的帧 ID 写入 `referenc
   基于边缘梯度位移搜索与结构一致性检测，对比每张关键帧与母图（Anchor）的偏移量：
   - **通过（`offset ≤ 1px`）**：直接进入线性光补帧。
   - **自动微调对齐（`1px < offset ≤ 6px`，纯刚体平移且边缘结构一致）**：引擎可执行原分辨率平移微调，仅以边缘像素补齐露出的窄边带，在 QA 报告中明示记录修正量（允许通过配置或 CLI 参数关闭自动纠偏）。
-  - **拦截返工（`offset > 6px` 或检测到结构变形/内容漂移）**：标红报错并阻止盲目补帧，引导用户或 Agent 触发单帧重绘，杜绝插值重影。
+  - **拦截返工（`offset > 6px` 或检测到结构变形/内容漂移）**：标红报错并阻止盲目补帧，引导用户或 Agent 触发单帧重绘，减少插值重影。边缘检查评估结构相似性，即使整体偏移为零，波浪、阴影或反光变化也可能触发拦截。
 
 ### 3.2 漫画线（`mode: "comic"`）
 - **适用场景**：有角色移动、动作变化、情节推进的 24 小时连环画故事。
@@ -87,7 +103,7 @@ App 或 CLI 首次保存关键帧时，将项目母图的帧 ID 写入 `referenc
 | **默认画布比例** | `16:9`（同时在预览与审片工作台内置 `16:10` MacBook 内置屏裁切参考线） |
 | **色彩空间** | 统一 `sRGB`（Linear RGB 补帧过程做 sRGB ↔ Linear Light LUT 精确转换，保证跨设备与原型一致） |
 | **安全区参考线** | 顶部 macOS 菜单栏（含刘海区）、底部 Dock、右侧常见桌面图标区、`16:10` 裁切边界 |
-| **驱动方式** | **双协议原生支持**：`apple_desktop:h24`（按 24 小时固定时间）与 `apple_desktop:solar`（随本地真实日出日落自动切换），均含浅/深色静态外观映射，零后台零耗电 |
+| **驱动方式** | **双协议原生支持**：`apple_desktop:h24`（按 24 小时固定时间）与 `apple_desktop:solar`（随本地真实日出日落自动切换），均含浅/深色静态外观映射，实际桌面由系统接管 |
 | **动态壁纸协议** | macOS 原生 `ImageIO` 编码 `.heic` + `apple_desktop:h24`（时间表 `ti`）或 `apple_desktop:solar`（太阳轨迹 `si`）XMP 二进制 Plist 元数据（均含 `ap.l` / `ap.d` 浅深色静态外观映射） |
 | **导出与应用方式** | **仅导出 `.heic` 并在 Finder 中高亮显示**，配合清晰的「系统设置 → 墙纸」手动应用指引；**不调用**系统壁纸修改 API，避免 macOS 额外权限弹窗与移动/删除工作目录导致的壁纸失效问题 |
 
@@ -104,20 +120,23 @@ App 或 CLI 首次保存关键帧时，将项目母图的帧 ID 写入 `referenc
 4. `dsw` CLI：非交互、机器优先的执行引擎。
 
 ### 5.2 `dsw` CLI 机器优先契约
-- 所有核心子命令均支持 `--json` 输出结构化结果，具备稳定退出码（`0` 成功，非 `0` 时在 JSON 错误中返回明确 `code`、`message` 与可执行的 `hint`），**绝不弹出阻塞终端的交互式提示**。
-- 核心子命令集：
-  - `dsw init <dir> --mode <lighting|comic>`：初始化标准透明项目文件夹与模板 `project.json`。
-  - `dsw validate <project.json> [--json]`：校验 Schema、时间合法性、帧引用完整性。
-  - `dsw auth <set|status|delete>`：读写 macOS Keychain 凭据（`status` 仅返回是否已配置，绝不打印明文）。
+- 命令支持 `--json`，脚本必须同时核对进程退出码和 JSON。`auth set` 默认在终端隐藏输入密钥，支持 `--from-stdin`。`qa` 可在成功产出报告时以非零状态提醒修复。遇到失败不自动重试付费请求。
+- 核心子命令集
+  - `dsw init <dir> --mode <lighting|comic>` 初始化普通文件夹与模板。
+  - `dsw validate <dir|project.json> --json` 检查配方并报告已有帧数。缺图不代表配方无效。`FRAME_SIZE_MISMATCH`、`UNREADABLE_FRAME` 为需先解决的图片告警。分享配方的目标帧数上限为 96，旧光影项目超出会提示体积风险。
+  - `dsw auth <set|status|verify|delete> [account] [--base-url <url>]` 管理凭据。`status` 只显示来源和状态，`verify` 联网核对模型列表。限流或响应结构不明时 `allValid` 为假，返回 `AUTH_VERIFICATION_INCOMPLETE` 和分项结果。
   - `dsw storyboard <project-dir> --idea "<idea>" [--frames <N>] [--draft-only] [--json]` 可先用 `--draft-only --json` 查看 `data.draft` 与校验结果，不写入项目。省略 `--draft-only` 沿用原有写入行为。两者都会请求文字模型。
   - `dsw generate <project-dir> [--anchor-only | --frame <id> | --regenerate-all] [--json]` 默认仅补缺帧，兼容 `--skip-existing`。已有项目母图时 `--anchor-only` 跳过。指定 `--frame` 可绘制或重画单帧，整批重画需显式使用 `--regenerate-all`。替换的旧图自动归档至 `history/`。
-  - `dsw qa <project-dir> [--auto-align] [--json]`：执行分辨率检查、光影线边缘梯度位移检测与可选微平移对齐，输出逐帧 QA 报告。
+  - `dsw generate <dir> --frame <id> --instruction "<修改要求>"` 只适用于已有图的单幕编辑。`--fit-canvas` 只允许适配新返回的图。
+  - 给本次 `generate` 的完整参数附加 `--dry-run --json`，离线读取 `data.origin`、`model`、`frameIDs`、`plannedCount`、`requestedSize`、`fitCanvas`、`imageKinds`、`inputFiles` 与 `planID`。确认后用 `--expect-plan <planID>` 替换 `--dry-run`。计划或输入改变时报 `PLAN_CHANGED` 或预检错误，重新评估。为保留旧脚本行为，直接省略两项仍可发送付费请求。
+  - `dsw export-recipe <dir> -o <story.json> --json` 另存可分享配方。
+  - `dsw qa <project-dir> [--auto-align] [--json]`：执行分辨率检查、光影线边缘梯度位移检测与可选微平移对齐，输出逐帧 QA 报告。仅当退出码为 0 且 `data.passed` 为真时进入封装。未通过时仍可得到 `ok: true` 和退出码 2。
   - `dsw preview <project-dir> --contact-sheet [--safe-area] [--json]`：生成带时间戳与安全区参考线的网格总览图，供多模态 Agent 单次读图完成全局视觉审片。
   - `dsw pack <project-dir> [-o <path.heic>] [--json]`：执行光影线补帧或漫画线切幕封装。光影线始终执行对齐检查，`--skip-qa` 仅对漫画线生效。先在目标目录写临时文件，回读核对尺寸、帧数、静态封面和完整的 `h24` 或 `solar` 排程，再原子替换目标 `.heic`。
   - `dsw inspect <file.heic> [--json]`：读取文件内的 `apple_desktop:h24` 或 `apple_desktop:solar` 排程与帧信息，检查已有标签的条目与索引。静态图可以没有动态标签。文件检查和实际桌面切换应分别验收。
 
 ### 5.3 双通道出图支持
-- **内置出图通道**：通过 `dsw generate` 调用配置好的 BYOK 生图 API（如 Gemini）。
+- **内置出图通道**：`dsw generate` 使用 Gemini 兼容接口，服务由可信的本机配置或明确的命令参数指定，每个阶段分别预演并确认接收方、模型、素材、数量与费用范围。
 - **BYO-Images 外部出图通道**：若用户的 Agent 自带其他生图工具、MCP 或本地 ComfyUI，Agent 可直接将生成好的关键帧按命名约定写入 `frames/`，然后只调用 `dsw qa → dsw preview → dsw pack` 完成质检、对齐、补帧与封装。
 
 ### 5.4 Skill 强制两段式人机确认闸门（防止烧额度与跑偏）
@@ -139,19 +158,19 @@ App 或 CLI 首次保存关键帧时，将项目母图的帧 ID 写入 `referenc
    - 输入用户想法与作息，输出严格通过 Schema 校验的 `project.json` 草案。
 2. **`ImageEditProvider`（画师，核心）**
    - 统一能力：`generateAnchor(prompt, referenceImages?, size)` 与 `editFrame(anchorImage, previousImage?, prompt, size)`。
-   - 公开版官方内置 3 类适配器：
-     - **Gemini Image API**（Phase 1 首批打通，原生多图参考 + 高一致性编辑）；
-     - **OpenAI Images / Edit 兼容协议**；
-     - **通用 HTTP JSON 模板（Custom Webhook / ComfyUI）**，支持进阶用户零代码接入自有端点。
+   - v1.0 计划提供 3 类适配器：
+     - **Gemini Image API**（v0.9 App 和 CLI 支持多图参考及编辑）；
+     - **OpenAI Images / Edit 兼容协议**（v0.9 由 App 提供）；
+     - **通用 HTTP JSON 模板（Custom Webhook / ComfyUI）**（规划中），支持进阶用户零代码接入自有端点。
    - 其他厂商原生协议通过 **BYO-Images** 通道或社区 PR 扩展。
 3. **`UpscalerProvider`（高清化，可选后处理）**
    - 默认 `none`（原生分辨率直出，零额外成本、零构图漂移）；预留协议支持外接超分 API 或本机 CLI（如 `realesrgan-ncnn-vulkan`）。
 
-### 6.2 密钥零明文安全模型（App / CLI / Agent 统一）
-- **统一存储**：`Dynamic Story Wallpaper.app` 与 `dsw` CLI 共享同一套 **macOS Keychain** 凭据命名空间。
-- **Agent 零接触明文 Key**：用户只需在 App 设置页或本地终端运行 `dsw auth set` 存入一次 API Key；此后外部 Agent 调用 `dsw generate` 时直接由进程从 Keychain 读取并注入请求头，**Agent 上下文全程接触不到明文密钥**。
-- **脚本兜底**：CLI 同时支持标准环境变量兜底（如 `GEMINI_API_KEY`、`OPENAI_API_KEY`），便于无 Keychain 的自动化脚本使用。
-- **硬性禁令**：任何日志、错误 JSON、QA 报告与 `project.json` 绝不写入明文 Key，打印请求调试信息时强制脱敏。
+### 6.2 本机凭据与发送范围
+- App 与 CLI 使用登录钥匙串的 `io.github.dynamic-story-wallpaper.credentials` 命名空间。仅官方 Google 和 OpenAI 生图保留旧账户，编剧和自定义服务按规范化地址绑定，官方编剧缺独立密钥时可复用同厂商官方生图密钥。第三方网关不回退到厂商密钥。远端要求 HTTPS，明文 HTTP 限回环地址。
+- 官方凭据支持 `GEMINI_API_KEY`、`GOOGLE_API_KEY`、`OPENAI_API_KEY`。CLI 显式指定 `--base-url` 时，编剧可读 `DSW_STORYTELLER_API_KEY`，自定义生图地址可读 `DSW_CUSTOM_IMAGE_API_KEY`。环境变量优先于对应的钥匙串值。App 保存新密钥后验证刚保存的值，并区分实际优先生效的环境变量。
+- 开启项目、导入、质检、预演、封装与回读无需联网。App 保存密钥、验证或刷新模型时请求模型列表。编剧发送创意和选定方向，生图发送该幕提示词、设置及已审查图片。图片内容若在确认后变化，停止相应请求。服务限流、凭据错误与无法确认须区分，模型列表响应本身不能证明绘制权限。
+- 禁止把密钥写入配方、日志、请求网址、测试资料或仓库。反馈错误时保留可排查类别，去掉服务返回的敏感内容。使用者自行在 App 或终端输入凭据。资料范围、钥匙串迁移和清理见 [PRIVACY.md](PRIVACY.md)。
 
 ---
 
@@ -169,11 +188,11 @@ App 或 CLI 首次保存关键帧时，将项目母图的帧 ID 写入 `referenc
 ### 7.2 原生工作台
 
 1. **左侧画面列表（幻灯片式缩略图栏）**
-   - 紧凑展示一天中的每一幕缩略图、时间点或太阳阶段、浅/深色静态封面标记、状态指示点与简短标题；支持点击或键盘上下键切换、触控板左右滑动快捷操作（左滑删除/重画，右滑设为浅/深色封面）、拖入本地照片替换单帧、快速新增与「生成剩余画面（仅补齐未生成帧，绝不重画已有底图）」入口，保证任意窗口宽度下零挤压零错位。
+   - 紧凑展示一天中的每一幕缩略图、时间点或太阳阶段、浅/深色静态封面标记、状态指示点与简短标题；支持点击或键盘上下键切换、触控板左右滑动快捷操作（左滑删除/重画，右滑设为浅/深色封面）、拖入本地照片替换单帧、快速新增与「生成剩余画面（仅补齐未生成帧，绝不重画已有底图）」入口，小窗口优先保留选择、预览与导出操作。
 2. **中央唯一 16:9 主画布舞台**
    - 始终聚焦作品本身：画面尚未生成时，画布原地给出清晰的新手第一步引导（试画第一张底图或直接拖入自有照片）；后台 AI 批量绘制时采用非阻塞流光微光与悬浮液态玻璃进度胶囊（支持随时停止），绝不遮挡已画好的画面，用户可自由切换浏览已完成帧，每画完一幕实时刷新缩略图与主画布。支持将本地图片直接拖拽到画布替换当前画面。
    - 舞台上方无遮挡工具条：显示当前时刻或实时插值比例、一键开关桌面安全区与 `16:10` 裁切辅助线、一键运行画面对齐检查与自动校准，绝不遮挡壁纸顶部的刘海与菜单栏预览区。
-   - 底部悬浮液态玻璃大气天色时间轴：带关键帧锚点标记与 24 小时/太阳轨迹微刻度，**拖拽过程 120Hz 实时跟随切换**（光影模式实时平滑过渡预览，漫画模式严格零混叠硬切），并支持上一幕/下一幕步进与可调速全天循环播放。
+   - 底部悬浮液态玻璃大气天色时间轴：带关键帧锚点标记与 24 小时/太阳轨迹微刻度，拖拽时跟随指针更新预览（光影模式实时平滑过渡预览，漫画模式严格零混叠硬切），并支持上一幕/下一幕步进与可调速全天循环播放。
 3. **右侧上下文检查器（原生 `.inspector`，可一键折叠）**
    - **「这一张」页签**：调整当前帧的时间/太阳阶段、查看分辨率、光线与画面描述、对齐状态解读、保持一致的参考方式、单帧重绘/本地替换，以及历史候选版本缩略图一键回退与左滑删除（编辑自动防抖落盘）。
    - **「整套壁纸」页签**：切换变化方式（平滑光影渐变 / 定时切换画面）、驱动方式（按 24 小时 / 随日出日落）、过渡细腻度、浅/深色静态封面、起始底图与角色参考图导入、画风与角色场景设定、AI 创作入口。
@@ -185,7 +204,7 @@ App 或 CLI 首次保存关键帧时，将项目母图的帧 ID 写入 `referenc
 
 ## 8. 最终公开形态验收清单（v1.0 Public Launch Checklist）
 
-从私有仓库转为公开开源发布前，必须全部满足：
+以下为 v1.0 正式公开目标。v0.9 候选版提供私有验证材料和[发行步骤](DISTRIBUTION.md)，仅在另行授权后才可公开。
 
 - [ ] **代码与测试**：`DynamicStoryCore`、`dsw` CLI 与 SwiftUI App 均可独立干净构建；核心单元测试（Recipe Schema、Linear RGB 补帧、边缘对齐 QA、原生 `h24` 封装与解析）全部通过；通过 1 套真 5K/4K 光影线样板与 1 套漫画线样板实测。
 - [ ] **Agent-Native 完整度**：仓库包含最新且与代码一致的 `AGENTS.md`、`skills/dynamic-story-wallpaper/SKILL.md`、`docs/schemas/project.schema.json`，并实测外部 Agent 仅凭读仓即可跑通完整流程（含两段式确认与 BYO-Images 通道）。

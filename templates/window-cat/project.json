@@ -1,0 +1,90 @@
+{
+  "canvas": {
+    "anchorStrategy": "anchor_and_previous",
+    "aspectRatio": "16:9",
+    "imageSize": "2K",
+    "safeAreaPreset": "macos-standard"
+  },
+  "keyframes": [
+    {
+      "action": "橘猫在木质窗台上伸懒腰打哈欠，窗外微风轻拂",
+      "id": "k01",
+      "light": "清晨斜射暖光",
+      "reference": "anchor",
+      "time": "08:00"
+    },
+    {
+      "action": "橘猫趴在阳光光斑里专注舔毛",
+      "id": "k02",
+      "light": "明亮上午阳光",
+      "reference": "anchor+prev",
+      "time": "10:00"
+    },
+    {
+      "action": "橘猫蹲在窗边盯着窗外飞过的小鸟，尾巴轻摆",
+      "id": "k03",
+      "light": "正午明亮日光",
+      "reference": "anchor+prev",
+      "time": "12:00"
+    },
+    {
+      "action": "橘猫蜷在窗台抱枕旁眯眼打盹",
+      "id": "k04",
+      "light": "温暖午后阳光",
+      "reference": "anchor+prev",
+      "time": "13:30"
+    },
+    {
+      "action": "橘猫醒来轻拍窗台上的小盆栽叶片",
+      "id": "k05",
+      "light": "柔和下午斜阳",
+      "reference": "anchor+prev",
+      "time": "15:30"
+    },
+    {
+      "action": "橘猫端坐窗前静静望着金色晚霞",
+      "id": "k06",
+      "light": "黄昏橘红色落日余晖",
+      "reference": "anchor+prev",
+      "time": "17:30"
+    },
+    {
+      "action": "书桌小台灯亮起，橘猫趴在窗台看远处亮灯的街道",
+      "id": "k07",
+      "light": "蓝调暮色与室内暖黄台灯亮起",
+      "reference": "anchor+prev",
+      "time": "19:00"
+    },
+    {
+      "action": "夜色深沉，橘猫在温暖抱枕上安稳熟睡",
+      "id": "k08",
+      "light": "静谧月夜与柔和暖光夜灯",
+      "reference": "anchor+prev",
+      "time": "20:00"
+    }
+  ],
+  "mode": "comic",
+  "schedule": {
+    "darkAppearanceFrame": "20:00",
+    "driver": "time",
+    "lightAppearanceFrame": "13:30",
+    "nightRange": {
+      "end": "08:00",
+      "start": "20:00"
+    },
+    "targetFrameCount": 8
+  },
+  "schemaVersion": 1,
+  "styleBible": {
+    "artStyle": "温暖日系水彩插画，细腻纸张纹理，柔和轮廓线，无文字无对话框",
+    "lockedElements": [
+      "木质窗框与室内固定机位透视保持一致",
+      "橘猫毛色花纹与体型特征保持一致",
+      "窗台绿植与抱枕位置固定"
+    ],
+    "safeAreaRule": "主体角色与核心道具位于画面中央偏下 60% 安全区域，顶部 10% 与底部 12% 留白以避开 macOS 菜单栏与 Dock，左右各留 6% 兼顾 16:10 裁切",
+    "characterGuide": "橘色虎斑猫，圆脸、白爪、白胸口，尾巴有环纹。",
+    "sceneGuide": "从室内望向打开的木窗，左侧是蓝白格抱枕，盆栽分列窗台两端。"
+  },
+  "title": "橘猫窗边的一天"
+}

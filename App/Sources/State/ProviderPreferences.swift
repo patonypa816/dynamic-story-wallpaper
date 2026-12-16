@@ -128,13 +128,13 @@ enum ImageProviderPreset: String, CaseIterable, Identifiable, Sendable {
         case .gemini:
             return [
                 ProviderModelOption(id: GeminiImageProvider.defaultModel, displayName: "Nano Banana 2.1", isImageCapable: true),
-                ProviderModelOption(id: "gemini-3-pro-image-preview", displayName: "Gemini 3 Pro Image", isImageCapable: true),
-                ProviderModelOption(id: "gemini-2.5-flash-image-preview", displayName: "Gemini 2.5 Flash Image", isImageCapable: true),
+                ProviderModelOption(id: "gemini-3-pro-image", displayName: "Gemini 3 Pro Image", isImageCapable: true),
+                ProviderModelOption(id: "gemini-3.1-flash-image", displayName: "Gemini 3.1 Flash Image", isImageCapable: true),
             ]
         case .openai:
             return [
-                ProviderModelOption(id: "gpt-image-1", displayName: "GPT Image 1", isImageCapable: true),
-                ProviderModelOption(id: "dall-e-3", displayName: "DALL·E 3", isImageCapable: true),
+                ProviderModelOption(id: OpenAIImageProvider.defaultModel, displayName: "GPT Image 2", isImageCapable: true),
+                ProviderModelOption(id: "gpt-image-2.5-flare", displayName: "GPT Image 2.5 Flare", isImageCapable: true),
             ]
         case .other:
             return []

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/patonypa816/dynamic-story-wallpaper/schemas/project.schema.json",
   "title": "Dynamic Story Wallpaper Recipe (v1)",
-  "description": "Shareable project.json recipe schema for Dynamic Story Wallpaper. MUST NEVER contain API keys or secrets.",
+  "description": "Creative data for Dynamic Story Wallpaper. Keep credentials and service addresses outside the recipe. Run dsw validate and dsw qa for cross-field and file checks.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -14,6 +14,8 @@
     "styleBible",
     "keyframes"
   ],
+  "if": { "properties": { "mode": { "const": "lighting" } } },
+  "then": { "properties": { "keyframes": { "minItems": 2 } } },
   "properties": {
     "schemaVersion": {
       "type": "integer",
@@ -117,14 +119,16 @@
     "references": {
       "type": ["object", "null"],
       "additionalProperties": false,
+      "description": "Local image inputs only. Removed from shared copies by export-recipe.",
       "properties": {
         "anchorImage": {
-          "type": ["string", "null"],
+          "anyOf": [{ "$ref": "#/$defs/imagePath" }, { "type": "null" }, { "const": "" }],
           "description": "Optional workspace-relative path to an anchor image, e.g. 'references/anchor.png'. When available it overrides the project frame used as the generation reference."
         },
         "characterSheets": {
-          "type": "array",
-          "items": { "type": "string" },
+          "type": ["array", "null"],
+          "default": [],
+          "items": { "$ref": "#/$defs/imagePath" },
           "description": "Optional workspace-relative paths to character or style reference images."
         }
       }
@@ -132,25 +136,26 @@
     "providers": {
       "type": ["object", "null"],
       "additionalProperties": false,
-      "description": "Non-secret model preferences only. NEVER put API keys here.",
+      "deprecated": true,
+      "description": "Read compatibility for old v1 files only. Ignored for all requests and removed from shared copies. Use app settings or explicit CLI options.",
       "properties": {
         "imageProvider": {
-          "type": "object",
+          "type": ["object", "null"],
           "additionalProperties": false,
           "required": ["kind", "model", "apiStyle"],
           "properties": {
             "kind": { "type": "string", "default": "gemini" },
             "model": { "type": "string", "default": "gemini-nano-banana-2.1" },
             "apiStyle": { "type": "string", "enum": ["interactions", "generateContent"] },
-            "baseURL": { "type": ["string", "null"] }
+            "baseURL": { "type": ["string", "null"], "deprecated": true, "description": "Ignored on read and omitted on save." }
           }
         },
         "storyteller": {
           "type": ["object", "null"],
           "additionalProperties": false,
-          "required": ["baseURL", "model"],
+          "required": ["model"],
           "properties": {
-            "baseURL": { "type": "string" },
+            "baseURL": { "type": ["string", "null"], "deprecated": true, "description": "Ignored on read and omitted on save." },
             "model": { "type": "string" }
           }
         }
@@ -167,7 +172,7 @@
           "id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]+$",
-            "description": "Unique filesystem-safe frame id, e.g. 'k01'."
+            "description": "Unique frame ID ignoring case, e.g. 'k01'. Keep one matching image in frames/."
           },
           "time": { "$ref": "#/$defs/timeOfDay" },
           "light": { "type": "string" },
@@ -189,6 +194,11 @@
     }
   },
   "$defs": {
+    "imagePath": {
+      "type": "string",
+      "pattern": "^(?!~)(?:(?!\\.{1,2}/)[^/:\\\\\\u0000]+/)*[^/:\\\\\\u0000]+\\.(?:[pP][nN][gG]|[jJ][pP][eE]?[gG]|[wW][eE][bB][pP]|[hH][eE][iI][cC])$",
+      "description": "A regular file inside this project, e.g. 'references/anchor.png'. No links, absolute paths or directory traversal."
+    },
     "timeOfDay": {
       "type": "string",
       "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",

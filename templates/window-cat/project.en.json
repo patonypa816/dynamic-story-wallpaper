@@ -1,0 +1,90 @@
+{
+  "canvas": {
+    "anchorStrategy": "anchor_and_previous",
+    "aspectRatio": "16:9",
+    "imageSize": "2K",
+    "safeAreaPreset": "macos-standard"
+  },
+  "keyframes": [
+    {
+      "action": "The cat stretches and yawns on the wooden sill.",
+      "id": "k01",
+      "light": "Morning rays",
+      "reference": "anchor",
+      "time": "08:00"
+    },
+    {
+      "action": "The cat grooms a paw in a patch of sunlight.",
+      "id": "k02",
+      "light": "Bright morning",
+      "reference": "anchor+prev",
+      "time": "10:00"
+    },
+    {
+      "action": "A passing bird catches the cat’s eye.",
+      "id": "k03",
+      "light": "Noon sun",
+      "reference": "anchor+prev",
+      "time": "12:00"
+    },
+    {
+      "action": "The cat curls up beside the cushion for a nap.",
+      "id": "k04",
+      "light": "Warm afternoon",
+      "reference": "anchor+prev",
+      "time": "13:30"
+    },
+    {
+      "action": "A sleepy paw reaches for a leaf.",
+      "id": "k05",
+      "light": "Slanting light",
+      "reference": "anchor+prev",
+      "time": "15:30"
+    },
+    {
+      "action": "The cat sits up to watch the sunset.",
+      "id": "k06",
+      "light": "Golden hour",
+      "reference": "anchor+prev",
+      "time": "17:30"
+    },
+    {
+      "action": "The street lights come on below the window.",
+      "id": "k07",
+      "light": "Blue hour and lamplight",
+      "reference": "anchor+prev",
+      "time": "19:00"
+    },
+    {
+      "action": "The cat falls asleep on the cushion.",
+      "id": "k08",
+      "light": "Moonlight",
+      "reference": "anchor+prev",
+      "time": "20:00"
+    }
+  ],
+  "mode": "comic",
+  "schedule": {
+    "darkAppearanceFrame": "20:00",
+    "driver": "time",
+    "lightAppearanceFrame": "13:30",
+    "nightRange": {
+      "end": "08:00",
+      "start": "20:00"
+    },
+    "targetFrameCount": 8
+  },
+  "schemaVersion": 1,
+  "styleBible": {
+    "artStyle": "Warm watercolor on textured paper, without text or speech bubbles.",
+    "lockedElements": [
+      "Open wooden windows and a fixed view from indoors",
+      "One ginger cat with consistent markings",
+      "Potted plants and a blue gingham cushion"
+    ],
+    "characterGuide": "Round-faced ginger tabby with white paws, a white bib and a ringed tail.",
+    "sceneGuide": "Two casement windows frame a quiet street. Plants flank the sill, with a cushion on the left.",
+    "safeAreaRule": "Keep the cat near the lower center. Leave room for the menu bar, Dock and desktop icons."
+  },
+  "title": "A Day on the Windowsill"
+}

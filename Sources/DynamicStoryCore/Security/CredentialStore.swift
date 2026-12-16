@@ -12,7 +12,7 @@ public enum CredentialAccount: String, Sendable, Hashable, Codable, CaseIterable
         case .gemini:
             return ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
         case .storyteller:
-            return ["DSW_STORYTELLER_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+            return ["DSW_STORYTELLER_API_KEY"]
         case .openai:
             return ["OPENAI_API_KEY"]
         case .customImage:
@@ -42,17 +42,20 @@ public struct CredentialStatus: Sendable, Hashable, Codable {
     public let configured: Bool
     public let source: CredentialSource
     public let environmentVariable: String?
+    public let reusedAccount: CredentialAccount?
 
     public init(
         account: CredentialAccount,
         configured: Bool,
         source: CredentialSource,
-        environmentVariable: String? = nil
+        environmentVariable: String? = nil,
+        reusedAccount: CredentialAccount? = nil
     ) {
         self.account = account
         self.configured = configured
         self.source = source
         self.environmentVariable = environmentVariable
+        self.reusedAccount = reusedAccount
     }
 }
 
@@ -74,9 +77,17 @@ public enum CredentialError: Error, LocalizedError, Sendable {
 }
 
 public protocol CredentialStore: Sendable {
+    func scoped(to identifier: String) -> any CredentialStore
+    func containsSecret(for account: CredentialAccount) -> Bool
     func setSecret(_ secret: String, for account: CredentialAccount) throws
     func getSecret(for account: CredentialAccount) throws -> String?
     func deleteSecret(for account: CredentialAccount) throws
+}
+
+extension CredentialStore {
+    public func containsSecret(for account: CredentialAccount) -> Bool {
+        (try? getSecret(for: account))?.isEmpty == false
+    }
 }
 
 /// Shared classic Login Keychain store used by both the unsandboxed SwiftUI app and `dsw` CLI.
@@ -87,6 +98,21 @@ public struct KeychainCredentialStore: CredentialStore {
 
     public init(service: String = KeychainCredentialStore.defaultService) {
         self.service = service
+    }
+
+    public func scoped(to identifier: String) -> any CredentialStore {
+        KeychainCredentialStore(service: service + "." + identifier)
+    }
+
+    /// Presence checks for offline launch and Settings must never request the password bytes.
+    public func containsSecret(for account: CredentialAccount) -> Bool {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account.rawValue,
+            kSecMatchLimit: kSecMatchLimitOne,
+        ]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
     public func setSecret(_ secret: String, for account: CredentialAccount) throws {
@@ -165,6 +191,16 @@ public struct KeychainCredentialStore: CredentialStore {
 public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [CredentialAccount: String] = [:]
+    private var scopes: [String: InMemoryCredentialStore] = [:]
+
+    public func scoped(to identifier: String) -> any CredentialStore {
+        lock.withLock {
+            if let existing = scopes[identifier] { return existing }
+            let scoped = InMemoryCredentialStore()
+            scopes[identifier] = scoped
+            return scoped
+        }
+    }
 
     public init(initial: [CredentialAccount: String] = [:]) {
         self.storage = initial
@@ -189,17 +225,20 @@ public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable
 public struct CredentialResolver: Sendable {
     public let store: any CredentialStore
     public let environment: [String: String]
+    private let variableNames: [String]?
 
     public init(
         store: any CredentialStore = KeychainCredentialStore(),
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        variableNames: [String]? = nil
     ) {
         self.store = store
         self.environment = environment
+        self.variableNames = variableNames
     }
 
     public func resolve(for account: CredentialAccount) throws -> String {
-        for envName in account.environmentVariables {
+        for envName in variableNames ?? account.environmentVariables {
             if let value = environment[envName]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !value.isEmpty {
                 return value
@@ -212,7 +251,7 @@ public struct CredentialResolver: Sendable {
     }
 
     public func status(for account: CredentialAccount) -> CredentialStatus {
-        for envName in account.environmentVariables {
+        for envName in variableNames ?? account.environmentVariables {
             if let value = environment[envName]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !value.isEmpty {
                 return CredentialStatus(
@@ -223,7 +262,7 @@ public struct CredentialResolver: Sendable {
                 )
             }
         }
-        if let stored = try? store.getSecret(for: account), !stored.isEmpty {
+        if store.containsSecret(for: account) {
             return CredentialStatus(account: account, configured: true, source: .keychain)
         }
         return CredentialStatus(account: account, configured: false, source: .none)
@@ -237,7 +276,7 @@ public struct CredentialResolver: Sendable {
 public enum SecretRedactor {
     public static func redact(_ text: String, secrets: [String]) -> String {
         var result = text
-        for secret in secrets where secret.count >= 4 {
+        for secret in secrets where !secret.isEmpty {
             result = result.replacingOccurrences(of: secret, with: "[REDACTED]")
         }
         return result

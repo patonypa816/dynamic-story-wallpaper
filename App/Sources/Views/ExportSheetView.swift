@@ -4,7 +4,15 @@ import SwiftUI
 struct ExportSheetView: View {
     @Bindable var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
-    @State private var autoAlignOnPack: Bool = true
+    @State private var autoAlignOnPack = true
+    @State private var fitConfirmation = false
+
+    private var canExport: Bool {
+        guard !store.isBusy, !store.isGeneratingFrames, store.canvas?.isComplete == true,
+              store.validationReport?.isValid == true else { return false }
+        guard let qa = store.qaReport, !qa.passed else { return true }
+        return qa.missingCount == 0 && qa.rejectedCount == 0 && qa.needsAutoAlignCount > 0 && autoAlignOnPack
+    }
 
     var body: some View {
         NavigationStack {
@@ -34,55 +42,11 @@ struct ExportSheetView: View {
                         }
                     }
 
-                    Section {
-                        LabeledContent(store.t("壁纸名称", "Wallpaper"), value: recipe.title)
-                        LabeledContent(store.t("变化方式", "Style"), value: store.modeLabel(recipe.mode))
-                        LabeledContent(store.t("切换依据", "Trigger"), value: store.driverLabel(recipe.schedule.effectiveDriver))
-
-                        if let report = store.validationReport, !report.isValid {
-                            ForEach(report.issues.filter { $0.severity == .error }, id: \.self) { issue in
-                                Label(issue.message, systemImage: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                            }
-                        } else if let report = store.validationReport {
-                            LabeledContent(store.t("画面准备度", "Readiness")) {
-                                Label(
-                                    store.missingFrameCount == 0
-                                        ? store.t("全部 \(report.keyframeCount) 幕已就绪", "All \(report.keyframeCount) moments ready")
-                                        : store.t("还差 \(store.missingFrameCount) 张画面", "\(store.missingFrameCount) image(s) missing"),
-                                    systemImage: (store.missingFrameCount == 0) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                                )
-                                .foregroundStyle((store.missingFrameCount == 0) ? .green : .orange)
-                            }
-                        }
-
-                        if recipe.mode == .lighting {
-                            Toggle(
-                                store.t("导出前自动校准微小画面偏移", "Auto-align minor shifts before exporting"),
-                                isOn: $autoAlignOnPack
-                            )
-                        }
-                    } header: {
-                        Text(store.t("导出确认", "Summary"))
-                    } footer: {
-                        Text(store.t("导出为 macOS 原生动态壁纸文件（.heic），设为桌面后完全由系统原生驱动，零后台耗电。", "Exports a native macOS dynamic wallpaper (.heic) with zero background processes and zero battery drain."))
-                    }
-
-                    if !store.sortedKeyframes.isEmpty {
-                        Section {
-                            StaticCoversPreviewGrid(store: store)
-                        } header: {
-                            Text(store.t("静态外观与访达封面", "Static & Finder Covers"))
-                        } footer: {
-                            Text(store.t(
-                                "仅当系统设为「浅色(静态)」「深色(静态)」或访达显示文件图标时展示这两张图，不影响全天动态切换。",
-                                "Only shown when macOS uses Light/Dark Still mode or for Finder thumbnails; does not affect dynamic playback."
-                            ))
-                        }
-                    }
-
                     if let result = store.lastPackResult, store.errorMessage == nil {
                         Section {
+                            Label(store.t("已写入并回读 \(result.frameCount) 帧", "Wrote and verified \(result.frameCount) frames"),
+                                  systemImage: "checkmark.circle.fill")
+                                .font(.headline).foregroundStyle(.green)
                             LabeledContent(store.t("文件名", "File")) {
                                 Text(URL(fileURLWithPath: result.outputPath).lastPathComponent)
                                     .font(.system(.body, design: .monospaced))
@@ -133,6 +97,8 @@ struct ExportSheetView: View {
                         } header: {
                             Text(store.t("设为桌面只需 3 步", "Apply in 3 Steps"))
                         }
+                    } else {
+                        summary(recipe)
                     }
 
                     Section {
@@ -142,9 +108,13 @@ struct ExportSheetView: View {
                             }
                             .studioSecondaryButton()
                             .controlSize(.small)
+                            .disabled(store.isBusy)
                         }
                     } header: {
                         Text(store.t("分享给朋友", "Share"))
+                    } footer: {
+                        Text(store.t("仅导出文字和排程，不含服务配置和图片路径。分享前请检查分镜中的私人信息。",
+                                     "Exports text and schedules without service settings or image paths. Review your text for private information."))
                     }
                 }
                 .formStyle(.grouped)
@@ -155,18 +125,139 @@ struct ExportSheetView: View {
                         Button(store.t("关闭", "Close")) { dismiss() }
                             .studioSecondaryButton()
                             .controlSize(.small)
+                            .disabled(store.isBusy)
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(store.t("开始导出", "Export .heic")) {
-                            store.packHEIC(autoAlign: autoAlignOnPack && recipe.mode == .lighting)
+                        if store.lastPackResult == nil {
+                            Button(store.t("开始导出", "Export .heic")) {
+                                store.packHEIC(autoAlign: autoAlignOnPack && recipe.mode == .lighting)
+                            }
+                            .studioPrimaryButton()
+                            .controlSize(.small)
+                            .disabled(!canExport)
                         }
-                        .studioPrimaryButton()
-                        .controlSize(.small)
-                        .disabled(store.isBusy || store.isGeneratingFrames || store.missingFrameCount > 0
-                                  || store.validationReport?.isValid != true)
+                    }
+                }
+                .interactiveDismissDisabled(store.isBusy)
+                .alert(store.t("统一画面尺寸？", "Fit images to the canvas?"), isPresented: $fitConfirmation) {
+                    Button(store.t("取消", "Cancel"), role: .cancel) {}
+                    Button(store.t("保留原图并统一尺寸", "Archive and Fit")) {
+                        if let canvas = store.canvas { store.fitCanvas(canvas) }
+                    }
+                } message: {
+                    if let canvas = store.canvas, let size = canvas.size {
+                        Text(store.t("将 \(canvas.conflicts.joined(separator: "、")) 等比缩放并居中裁切至 \(size)。边缘可能被裁去，原图留在历史记录中。",
+                                     "Scale and center-crop \(canvas.conflicts.joined(separator: ", ")) to \(size). Edges may be trimmed. Originals stay in History."))
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func summary(_ recipe: Recipe) -> some View {
+        Section {
+            LabeledContent(store.t("壁纸名称", "Wallpaper"), value: recipe.title)
+            LabeledContent(store.t("变化方式", "Style"), value: store.modeLabel(recipe.mode))
+            LabeledContent(store.t("切换依据", "Trigger"), value: store.driverLabel(recipe.schedule.effectiveDriver))
+            if let report = store.validationReport, !report.isValid {
+                ForEach(report.issues.filter { $0.severity == .error }, id: \.self) { issue in
+                    Label(issue.message, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
+            if let canvas = store.canvas {
+                if let size = canvas.size {
+                    LabeledContent(store.t("画布尺寸", "Canvas"), value: size.description)
+                }
+                if canvas.isComplete {
+                    Label(store.t("已核对 \(recipe.keyframes.count) 幕尺寸", "Checked sizes of \(recipe.keyframes.count) scenes"),
+                          systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                } else {
+                    canvasIssues(canvas)
+                }
+                if recipe.mode == .lighting && canvas.isComplete {
+                    alignment
+                }
+            }
+        } header: {
+            Text(store.t("导出确认", "Summary"))
+        } footer: {
+            Text(store.t("导出原生 .heic 文件。设为桌面后由 macOS 切换，可退出本应用。", "Export a native .heic file. Once applied, macOS handles transitions with the app closed."))
+        }
+
+        if !store.sortedKeyframes.isEmpty {
+            Section {
+                StaticCoversPreviewGrid(store: store).disabled(store.isBusy)
+            } header: {
+                Text(store.t("静态外观与访达封面", "Static & Finder Covers"))
+            } footer: {
+                Text(store.t("仅用于浅色或深色静态外观与文件封面，不改变全天排程。",
+                             "These covers apply to Light and Dark stills and Finder thumbnails. The schedule stays unchanged."))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func canvasIssues(_ canvas: FrameCanvas) -> some View {
+        ForEach(canvas.missing, id: \.self) { id in
+            issueRow(id, store.t("缺少图片", "Missing image"))
+        }
+        ForEach(canvas.unreadable, id: \.self) { id in
+            issueRow(id, store.t("无法读取，请替换图片", "Unreadable. Replace this image."))
+        }
+        ForEach(canvas.conflicts, id: \.self) { id in
+            if let actual = canvas.dimensions[id], let size = canvas.size {
+                issueRow(id, "\(actual) → \(size)")
+            }
+        }
+        if !canvas.conflicts.isEmpty && canvas.unreadable.isEmpty {
+            Button(store.t("统一 \(canvas.conflicts.count) 幕的尺寸…", "Fit \(canvas.conflicts.count) mismatched image(s)…")) {
+                fitConfirmation = true
+            }
+            .disabled(store.isBusy)
+        }
+    }
+
+    private func issueRow(_ id: String, _ detail: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            if let frame = store.sortedKeyframes.first(where: { $0.id == id }) {
+                Text("\(frame.time.formatted) · \(id)").monospacedDigit()
+                Text(detail).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(store.t("查看", "Review")) {
+                    store.selectFrame(frame)
+                    store.inspectorTab = .frame
+                    store.showInspector = true
+                    dismiss()
+                }
+                .disabled(store.isBusy)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var alignment: some View {
+        if let report = store.qaReport {
+            if report.passed {
+                Label(store.t("已通过对齐检查", "Alignment check passed"), systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else {
+                ForEach(report.frames.filter { $0.status == .rejected || $0.status == .needsAutoAlign }, id: \.frameID) { frame in
+                    issueRow(frame.frameID, store.humanQASummary(frame))
+                }
+            }
+        } else {
+            Text(store.t("导出时将检查对齐，过渡有重影风险时会停止。", "Export checks alignment and stops if the images risk ghosting."))
+                .foregroundStyle(.secondary)
+        }
+        HStack {
+            Toggle(store.t("导出时自动校准微小偏移", "Auto-align small shifts on export"), isOn: $autoAlignOnPack)
+                .disabled(store.isBusy)
+            Spacer()
+            Button(store.t("检查对齐", "Check Alignment")) { store.runQA(autoAlign: false) }
+                .disabled(store.isBusy || store.validationReport?.isValid != true)
         }
     }
 }

@@ -268,15 +268,15 @@ private actor CreativePromptRecorder: ImageEditProvider {
     private(set) var prompts: [String] = []
 
     func generateAnchor(_ request: AnchorGenerationRequest) async throws -> GeneratedImage {
-        record(request.prompt)
+        try record(request.prompt)
     }
 
     func editFrame(_ request: FrameEditRequest) async throws -> GeneratedImage {
-        record(request.prompt)
+        try record(request.prompt)
     }
 
-    private func record(_ prompt: String) -> GeneratedImage {
+    private func record(_ prompt: String) throws -> GeneratedImage {
         prompts.append(prompt)
-        return GeneratedImage(data: Data([0x89, 0x50, 0x4E, 0x47, 0x01]), mimeType: "image/png")
+        return GeneratedImage(data: try generationTestPNG(), mimeType: "image/png")
     }
 }
