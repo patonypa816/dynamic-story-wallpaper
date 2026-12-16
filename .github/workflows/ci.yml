@@ -1,0 +1,66 @@
+name: macOS CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode with the macOS 26 SDK or later
+        shell: bash
+        run: |
+          for xcode in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
+            [[ -d "$xcode" ]] || continue
+            sdk="$(DEVELOPER_DIR="$xcode" xcrun --sdk macosx --show-sdk-version 2>/dev/null)" || continue
+            if [[ "${sdk%%.*}" -ge 26 ]]; then
+              printf 'DEVELOPER_DIR=%s\n' "$xcode" >> "$GITHUB_ENV"
+              DEVELOPER_DIR="$xcode" xcodebuild -version
+              DEVELOPER_DIR="$xcode" xcrun swift --version
+              exit 0
+            fi
+          done
+          echo '::error::No Xcode installation with the macOS 26 SDK or later.'
+          exit 1
+
+      - name: Build CLI and run offline Swift tests
+        run: |
+          swift build --disable-automatic-resolution
+          swift test --disable-automatic-resolution
+
+      - name: Verify bundled samples and offline request preview
+        run: ./scripts/check-samples.sh
+
+      - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Build macOS app
+        run: |
+          bash -n scripts/package-dmg.sh
+          ./scripts/generate-app-project.sh
+          xcodebuild -project App/DynamicStoryWallpaper.xcodeproj \
+            -scheme DynamicStoryWallpaper -configuration Debug \
+            -destination 'platform=macOS' -derivedDataPath "$RUNNER_TEMP/DSW" \
+            -disableAutomaticPackageResolution -skipPackageUpdates \
+            CODE_SIGNING_ALLOWED=NO build
+          resources="$RUNNER_TEMP/DSW/Build/Products/Debug/Dynamic Story Wallpaper.app/Contents/Resources"
+          test -s "$resources/AppIcon.icns"
+          test -s "$resources/LICENSE"
+          diff -r templates "$resources/templates"
